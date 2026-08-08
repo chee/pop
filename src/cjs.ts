@@ -11,16 +11,18 @@ const CJS = /(^|[^.\w$])(require\s*\(|module\.exports|exports\.[A-Za-z_$])/;
 export async function findCommonJs(
   entries: Record<string, string>,
   files: Files,
-  catalogPath: string
+  ...roots: string[]
 ): Promise<string[]> {
-  const prefix = catalogPath.endsWith("/") ? catalogPath : `${catalogPath}/`;
+  const prefixes = roots.map((root) => (root.endsWith("/") ? root : `${root}/`));
   const cjs: string[] = [];
   for (const [specifier, url] of Object.entries(entries)) {
-    if (!url.startsWith(prefix)) continue;
-    const file = files.get(url.slice(prefix.length));
+    const prefix = prefixes.find((p) => url.startsWith(p));
+    if (!prefix) continue;
+    const path = url.slice(prefix.length);
+    const file = files.get(path);
     if (typeof file?.content !== "string") continue;
     if (CJS.test(file.content) && !file.content.startsWith(MARKER)) {
-      cjs.push(`${specifier} (${url.slice(prefix.length)})`);
+      cjs.push(`${specifier} (${path})`);
     }
   }
   return cjs;

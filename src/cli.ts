@@ -13,8 +13,14 @@ import {
   createCatalog,
 } from "./push.ts";
 import { conflicts, pull, type Conflict } from "./pull.ts";
-import { readCatalog, requireCatalog } from "./config.ts";
-import { undeclared } from "./imports.ts";
+import {
+  placementFor,
+  readCatalog,
+  readPopConfig,
+  requireCatalog,
+} from "./config.ts";
+import { readJson } from "./materialise.ts";
+import { importsAt, readImports, undeclared } from "./imports.ts";
 import { bold, cyan, dim, green, red, yellow } from "./colour.ts";
 import { copyPackage } from "./stage.ts";
 import { weasel } from "./weasel.ts";
@@ -32,8 +38,14 @@ const { values, positionals } = parseArgs({
   },
 });
 
-const [group, command] = positionals[0] === "cat" || positionals[0] === "catalog"
-  ? [positionals[0], positionals[1]]
+const GROUPS: Record<string, string> = {
+  cat: "cat",
+  catalog: "cat",
+  imports: "imports",
+};
+
+const [group, command] = GROUPS[positionals[0]]
+  ? [GROUPS[positionals[0]], positionals[1]]
   : [undefined, positionals[0]];
 
 if (positionals.join(" ") === "goes the weasel") {
@@ -48,6 +60,7 @@ const COMMANDS = `pop — patchwork catalogs
   pop cat down        set dependencies to the versions the catalog holds
   pop cat pack        build the catalog and stage it, without sending it
   pop cat up          pack it, then send it to the sync server
+  pop imports emit    write imports.json where package.json exports it
 
 "catalog" works anywhere "cat" does.`;
 
@@ -71,24 +84,25 @@ The catalog url lives in package.json, because patchwork reads it at load time:
 Everything else is pop's business, and lives in pop.json:
 
   {
-    "catalog": {
-      "local": ["fussy-lib"],
+    "imports": {
+      "catalog": ["solid-js", "@codemirror/*"],
       "skip": ["provided-by-the-page"]
     }
   }
 
-Every dependency is shared through the catalog unless pop.json says otherwise:
+Nothing is catalogued unless pop.json asks for it:
 
-  share  (the default) the version the catalog already holds wins
-  local  this package's own version, resolved for it alone
-  skip   provided by the runtime; not catalogued, left bare
+  bundle   (the default) not catalogued; your bundler inlines it
+  catalog  shared, so packages using this catalog get the one module
+  local    emitted next to imports.json, under packages/, and resolved there
+  skip     provided by the runtime; not catalogued, left bare
 
 @automerge/*, @keyhive/* and @inkandswitch/patchwork-* are skipped by default;
-name one under "share" to catalogue it anyway.
+name one under "catalog" to share it anyway.
 
-up writes imports.json where package.json exports it, and adds the export if
-it is missing. pack touches nothing you own: it stages a copy of the package,
-with its imports.json, next to the catalog.`;
+"pop imports emit" is the only command that writes imports.json into your
+package. pack touches nothing you own: it stages a copy of the package, with
+its imports.json, next to the catalog.`;
 
 if (values.help || command === "help") {
   console.log(HELP);
@@ -100,17 +114,22 @@ if (!command) {
   process.exit(0);
 }
 
-const KNOWN = ["init", "down", "pack", "up"];
+const KNOWN: Record<string, string[]> = {
+  cat: ["init", "down", "pack", "up"],
+  imports: ["emit"],
+};
+
 if (!group) {
-  const hint = KNOWN.includes(command)
-    ? ` — did you mean \`pop cat ${command}\`?`
+  const owner = Object.keys(KNOWN).find((g) => KNOWN[g].includes(command));
+  const hint = owner
+    ? ` — did you mean \`pop ${owner} ${command}\`?`
     : " — try `pop help`";
   console.error(`${red("pop:")} no such command ${bold(command)}${hint}`);
   process.exit(1);
 }
-if (!KNOWN.includes(command)) {
+if (!KNOWN[group].includes(command)) {
   console.error(
-    `${red("pop:")} no such catalog command ${bold(command ?? "")} — try \`pop help\``
+    `${red("pop:")} no such ${group} command ${bold(command ?? "")} — try \`pop help\``
   );
   process.exit(1);
 }
@@ -166,8 +185,19 @@ if (command === "down") {
   const pkg = JSON.parse(await readFile(pkgPath, "utf-8"));
   const catalog = requireCatalog(readCatalog(pkg));
 
+  // Only the dependencies you share are the catalog's to decide. A bundled one
+  // is yours, and moving it onto someone else's version would undo the point.
+  const config = readPopConfig(
+    await readJson(join(root, "pop.json")).catch(() => undefined)
+  );
+  const shared = Object.fromEntries(
+    Object.entries((pkg.dependencies ?? {}) as Record<string, string>).filter(
+      ([name]) => placementFor(name, config) === "catalog"
+    )
+  );
+
   const versions = await catalogVersions(catalog, values["sync-server"]);
-  const { changes, incompatible } = pull(pkg.dependencies ?? {}, versions);
+  const { changes, incompatible } = pull(shared, versions);
 
   for (const { name, from, to } of changes) {
     pkg.dependencies[name] = to;
@@ -187,7 +217,11 @@ if (command === "down") {
         ` install to pick them up`
     );
   } else {
-    console.log(`${bold("pop:")} already on the catalog's versions`);
+    console.log(
+      Object.keys(shared).length
+        ? `${bold("pop:")} already on the catalog's versions`
+        : `${bold("pop:")} nothing is shared — pop.json's imports.catalog is empty`
+    );
   }
   process.exit(0);
 }
@@ -250,6 +284,8 @@ console.log(
   `${bold("pop:")} ${result.targets.length} target(s), ${result.packages.size}` +
     ` package(s) in the catalog`
 );
+if (result.bundled.length)
+  console.log(dim(`  bundled: ${result.bundled.join(", ")}`));
 if (result.skipped.length)
   console.log(dim(`  skipped: ${result.skipped.join(", ")}`));
 if (result.transpiled.length)
@@ -265,6 +301,17 @@ if (result.commonjs.length) {
       ` CommonJS and will not load:`
   );
   for (const entry of result.commonjs) console.warn(`  ${yellow("!")} ${entry}`);
+}
+
+if (group === "imports") {
+  const { at, added, local } = await writeImports(result, root);
+  console.log(
+    `  wrote ${cyan(at)}` + (local ? dim(`, and ${local} local file(s)`) : "")
+  );
+  if (added) {
+    console.log(dim(`  added "./imports.json" to package.json exports`));
+  }
+  process.exit(0);
 }
 
 if (command === "pack") {
@@ -286,9 +333,18 @@ if (command === "pack") {
   process.exit(0);
 }
 
-const { at, added } = await writeImports(result, root);
-console.log(`  wrote ${cyan(at)}`);
-if (added) console.log(dim(`  added "./imports.json" to package.json exports`));
+// `up` sends the catalog; it doesn't write in your package. But an
+// imports.json that disagrees with what was just sent points at versions the
+// catalog no longer holds, so say so.
+const onDisk = await readImports(root);
+const fresh = JSON.stringify(result.imports, null, 2) + "\n";
+if (onDisk !== fresh) {
+  const { at } = await importsAt(root);
+  console.warn(
+    `\n${yellow("pop:")} ${cyan(at)} is ${onDisk === undefined ? "missing" : "out of date"}` +
+      ` — \`pop imports emit\` writes it`
+  );
+}
 
 const syncServer = values["sync-server"] ?? DEFAULT_SYNC_SERVER;
 

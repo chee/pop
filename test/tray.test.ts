@@ -14,6 +14,8 @@ import { JSDOM } from "jsdom";
 
 const CATALOG = "automerge:6iXwddwF9cwrjmM5yqp2xUENxUY";
 const MODULE = "automerge:9xmenDMesy3VZPzExJqcnX5FdxZ";
+// no export for its imports.json, and it should resolve anyway
+const QUIET = "automerge:3fnHi7WBtSKfxhFA8vQd2wYVvpe";
 
 const files: Record<string, unknown> = {
   [`/${encodeURIComponent(MODULE)}/package.json`]: {
@@ -23,6 +25,13 @@ const files: Record<string, unknown> = {
   },
   [`/${encodeURIComponent(MODULE)}/imports.json`]: {
     debug: `/${encodeURIComponent(CATALOG)}/debug@4.4.3/src/browser.js`,
+  },
+  [`/${encodeURIComponent(QUIET)}/package.json`]: {
+    name: "quiet",
+    patchwork: { catalog: CATALOG },
+  },
+  [`/${encodeURIComponent(QUIET)}/imports.json`]: {
+    ms: `/${encodeURIComponent(CATALOG)}/ms@2.1.3/index.js`,
   },
   [`/${encodeURIComponent(CATALOG)}/scopes.json`]: {
     [`/${encodeURIComponent(CATALOG)}/debug@4.4.3/`]: {
@@ -51,7 +60,7 @@ test("the tray renders what it injected", async () => {
   (window as any).patchwork = {
     packages: {
       doneLoading: Promise.resolve(),
-      handles: { user: { doc: () => ({ modules: [MODULE] }) } },
+      handles: { user: { doc: () => ({ modules: [MODULE, QUIET] }) } },
       staticManifests: {},
     },
   };
@@ -79,13 +88,14 @@ test("the tray renders what it injected", async () => {
 
   const text = element.textContent ?? "";
   assert.match(text, /example/, "the package is listed by name");
+  assert.match(text, /quiet/, "and so is the one with no export");
   assert.match(text, /1 imports/);
   assert.match(text, /1 scopes/);
   assert.equal(element.querySelector(".count")?.textContent, "1");
   assert.ok(!element.querySelector("[data-error]"), "nothing failed");
 
   const maps = [...window.document.head.querySelectorAll("script[type=importmap]")];
-  assert.equal(maps.length, 2, "one for the catalog, one for the package");
+  assert.equal(maps.length, 3, "one for the catalog, one per package");
   for (const map of maps) {
     const parsed = JSON.parse(map.textContent!);
     assert.ok(!("imports" in parsed), "scopes only, never a global name");

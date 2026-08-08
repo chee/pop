@@ -6,6 +6,7 @@ import {
   materialise,
   readJson,
   isResolvable,
+  splitPackage,
   type Files,
   type Pkg,
 } from "./materialise.ts";
@@ -23,6 +24,9 @@ import {
   type PopConfig,
 } from "./config.ts";
 
+/** Where a `local` package sits, relative to imports.json. */
+export const LOCAL_PATH = "./packages/";
+
 export type BuildOptions = { root?: string; env?: string[] };
 
 export type BuildResult = {
@@ -39,8 +43,14 @@ export type BuildResult = {
   packages: Map<string, Pkg>;
   catalog: string;
   catalogPath: string;
+  /** pop.json, as read for this build. */
+  config: PopConfig;
   targets: string[];
   skipped: string[];
+  /** Left to the bundler: not materialised, not in the map. */
+  bundled: string[];
+  /** `name@version/path` -> file, for the packages that go in the build dir. */
+  localFiles: Files;
   transpiled: string[];
   reexporters: string[];
   commonjs: string[];
@@ -59,54 +69,79 @@ export async function build(options: BuildOptions = {}): Promise<BuildResult> {
 
   const deps = Object.entries((pkgJson.dependencies ?? {}) as Record<string, string>);
   const resolvable = deps.filter(([, spec]) => isResolvable(spec));
-  const targets = resolvable
-    .filter(([name]) => placementFor(name, config) !== "skip")
-    .map(([name]) => name);
-  const skipped = resolvable
-    .filter(([name]) => placementFor(name, config) === "skip")
-    .map(([name]) => name);
+  // Only what pop.json shares or keeps locally is resolved here. The rest is
+  // the bundler's, and pop has nothing to say about it.
+  const placed = (want: string) =>
+    resolvable.filter(([name]) => placementFor(name, config) === want).map(([n]) => n);
+  const targets = [...placed("catalog"), ...placed("local")];
+  const skipped = placed("skip");
+  const bundled = placed("bundle");
 
   const packages = await collect(root, config);
   const { files, transpiled } = await materialise(packages);
 
-  const pinned = Object.fromEntries(
-    [...packages.values()]
-      .filter((p) => p.placement === "local")
-      .map((p) => [p.name, p.version])
+  // A local package is served from the build directory, so its urls are
+  // relative to imports.json rather than absolute into the catalog.
+  const local = new Set(
+    [...packages.entries()]
+      .filter(([, pkg]) => pkg.placement === "local")
+      .map(([key]) => key)
   );
 
   const maps: Maps = await generate(
     files,
     targets,
-    catalogPath,
+    (key) => (local.has(key) ? LOCAL_PATH : catalogPath),
     env,
-    pinned,
     (specifier) => isProvided(specifier, config)
   );
-  const catalogTree = await buildCatalog(files, packages, maps, catalogPath);
+
+  const catalogFiles: Files = new Map();
+  const localFiles: Files = new Map();
+  for (const [path, entry] of files) {
+    (local.has(splitPackage(path)[0]) ? localFiles : catalogFiles).set(path, entry);
+  }
+  const catalogued = new Map(
+    [...packages].filter(([, pkg]) => pkg.placement === "catalog")
+  );
+  const catalogTree = await buildCatalog(
+    catalogFiles,
+    catalogued,
+    maps,
+    catalogPath
+  );
 
   const scoped = Object.values(maps.scopes).flatMap((s) => Object.entries(s));
   const commonjs = await findCommonJs(
     { ...maps.imports, ...Object.fromEntries(scoped) },
     files,
-    catalogPath
+    catalogPath,
+    LOCAL_PATH
   );
 
   return {
     ...maps,
     catalogTree,
     docs: [...catalogTree.packages.values()].reduce(countDirs, 0),
-    outgoing: [...packages.values()].reduce((map, pkg) => {
-      // A name can appear twice: a nested conflict sends both versions.
-      map.set(pkg.name, [...(map.get(pkg.name) ?? []), pkg.version]);
-      return map;
-    }, new Map<string, string[]>()),
+    // Only shared packages can clash. A bundled one is deliberately your own
+    // copy, so the catalog holding another version of it is the arrangement
+    // working, not a problem.
+    outgoing: [...packages.values()]
+      .filter((pkg) => pkg.placement === "catalog")
+      .reduce((map, pkg) => {
+        // A name can appear twice: a nested conflict sends both versions.
+        map.set(pkg.name, [...(map.get(pkg.name) ?? []), pkg.version]);
+        return map;
+      }, new Map<string, string[]>()),
     files,
     packages,
     catalog,
     catalogPath,
+    config,
     targets,
     skipped,
+    bundled,
+    localFiles,
     transpiled,
     reexporters: catalogTree.reexporters,
     commonjs,
@@ -114,27 +149,43 @@ export async function build(options: BuildOptions = {}): Promise<BuildResult> {
 }
 
 /**
- * `imports.json` belongs to the package. Nothing is written globally.
+ * `imports.json` belongs to the package, and goes wherever package.json's
+ * exports say. The `local` packages go next to it, under `packages/`, because
+ * that is what its relative urls point at — the two are one artifact, and a
+ * build that emitted only the map would resolve into an empty directory.
  *
- * The export is added rather than merely warned about: the loader only asks
- * for the file when a package advertises it, because asking every package and
- * taking the 404 makes the automerge worker log a failure per package.
+ * The export is added rather than merely warned about, so a bundler that moves
+ * the file has somewhere to read the intent from.
  */
 export async function writeImports(
   result: BuildResult,
-  root: string
-): Promise<{ at: string; added: boolean }> {
-  const { at, declared } = await importsAt(root);
+  root: string,
+  options: { at?: string; declare?: boolean } = {}
+): Promise<{ at: string; declared: boolean; added: boolean; local: number }> {
+  const found = await importsAt(root);
+  const declared = found.declared;
+  const at = declared ? found.at : (options.at ?? found.at);
   const target = resolve(root, at);
-  await mkdir(dirname(target), { recursive: true });
+  const dir = dirname(target);
+  await mkdir(dir, { recursive: true });
   await writeFile(target, JSON.stringify(result.imports, null, 2) + "\n");
-  if (declared) return { at, added: false };
+
+  for (const [path, entry] of result.localFiles) {
+    const file = join(dir, LOCAL_PATH, path);
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, entry.content as string | Uint8Array);
+  }
+  const local = result.localFiles.size;
+
+  if (declared || options.declare === false) {
+    return { at, declared, added: false, local };
+  }
 
   const pkgPath = join(root, "package.json");
   const pkg = await readJson(pkgPath);
   pkg.exports = { ...(pkg.exports ?? {}), [IMPORTS_EXPORT]: at };
   await writeFile(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
-  return { at, added: true };
+  return { at, declared, added: true, local };
 }
 
 /**

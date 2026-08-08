@@ -1,7 +1,10 @@
 import http from "node:http";
 import { Generator } from "@jspm/generator";
 import semver from "semver";
-import { contents, type Files } from "./materialise.ts";
+import { contents, splitPackage, type Files } from "./materialise.ts";
+
+/** Where a package's files end up, given its `name@version` key. */
+export type PathFor = (key: string) => string;
 
 export type Maps = {
   imports: Record<string, string>;
@@ -24,11 +27,7 @@ async function serve(files: Files) {
   return { origin: `http://127.0.0.1:${port}/`, close: () => server.close() };
 }
 
-function provider(
-  origin: string,
-  available: Record<string, string[]>,
-  pinned: Record<string, string>
-) {
+function provider(origin: string, available: Record<string, string[]>) {
   return {
     ownsUrl: (url: string) => url.startsWith(origin),
     pkgToUrl: (pkg: { name: string; version: string }) =>
@@ -44,16 +43,11 @@ function provider(
       if (at <= 0) return null;
       return { registry: "npm", name: seg.slice(0, at), version: seg.slice(at + 1) };
     },
-    // `local` packages take the version this project installed. Everything else
-    // takes whatever the catalog already holds, so packages converge instead of
-    // each pinning its own copy.
+    // Only versions installed here are on offer, so this picks between the
+    // copies this project actually has.
     async resolveLatestTarget(target: { name: string; range?: unknown }) {
       const versions = available[target.name];
       if (!versions?.length) return null;
-      const local = pinned[target.name];
-      if (local && versions.includes(local)) {
-        return { registry: "npm", name: target.name, version: local };
-      }
       const range = String(target.range ?? "*");
       const version =
         semver.maxSatisfying(versions, range, { includePrerelease: true }) ??
@@ -66,9 +60,8 @@ function provider(
 export async function generate(
   files: Files,
   targets: string[],
-  catalogPath: string,
+  pathFor: PathFor,
   env: string[],
-  pinned: Record<string, string> = {},
   ignore: (specifier: string) => boolean = () => false
 ): Promise<Maps> {
   if (!targets.length) return { imports: {}, scopes: {} };
@@ -78,20 +71,29 @@ export async function generate(
       mapUrl: origin,
       rootUrl: origin,
       defaultProvider: "catalog",
-      customProviders: { catalog: provider(origin, contents(files), pinned) },
+      customProviders: { catalog: provider(origin, contents(files)) },
       env,
       ignore: (specifier: string) => ignore(specifier),
     });
     await generator.install(targets);
-    return reroot(generator.getMap() as Maps, catalogPath);
+    return reroot(generator.getMap() as Maps, pathFor);
   } finally {
     close();
   }
 }
 
-function reroot(map: Maps, catalogPath: string): Maps {
-  const prefix = catalogPath.endsWith("/") ? catalogPath : `${catalogPath}/`;
-  const at = (url: string) => (url.startsWith("/") ? prefix + url.slice(1) : url);
+/**
+ * jspm resolves against the little server the files were traced from; this
+ * moves each url to wherever that package is actually going to live — the
+ * catalog for most of them, the build directory for a `local` one.
+ */
+function reroot(map: Maps, pathFor: PathFor): Maps {
+  const at = (url: string) => {
+    if (!url.startsWith("/")) return url;
+    const path = url.slice(1);
+    const prefix = pathFor(splitPackage(path)[0]);
+    return (prefix.endsWith("/") ? prefix : `${prefix}/`) + path;
+  };
   const values = (o: Record<string, string> = {}) =>
     Object.fromEntries(Object.entries(o).map(([k, v]) => [k, at(v)]));
   return {

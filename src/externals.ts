@@ -6,16 +6,14 @@
  * a copy each, and a singleton stops being one. So everything the runtime is
  * going to resolve stays a bare specifier — the catalog resolves what
  * `imports.json` names, the page provides what `pop.json` skips — and the
- * bundle carries only this package's own source.
+ * bundle carries the rest, which is the default and most of it.
  *
- * The bundler plugins (`pop/vite`, `pop/esbuild`) are two ways of saying this
- * same list to two different bundlers.
+ * This asks the build, not the file: `imports.json` on disk is the last build's
+ * answer, and may be stale, missing, or about to be overwritten by this one.
  */
 
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
-import { packageName, placementFor, readPopConfig } from "./config.ts";
-import { readImports } from "./imports.ts";
+import { packageName, placementFor } from "./config.ts";
+import type { BuildResult } from "./index.ts";
 
 export type Externals = {
   /** The bare specifiers, for a bundler that wants a list rather than a test. */
@@ -24,52 +22,22 @@ export type Externals = {
   match: (id: string) => boolean;
 };
 
-async function readJson(path: string): Promise<any | undefined> {
-  try {
-    return JSON.parse(await readFile(path, "utf-8"));
-  } catch {
-    return undefined;
-  }
-}
-
-
-/**
- * What this package resolves at runtime rather than at build time. Before the
- * first `pop cat pack` there is no `imports.json`, so the dependencies pop is
- * about to catalogue stand in for it — a build that happens first still gets
- * the same answer.
- */
-export async function externals(root: string): Promise<Externals> {
-  const pkgJson = (await readJson(join(root, "package.json"))) ?? {};
-  const config = readPopConfig(await readJson(join(root, "pop.json")));
-
-  const text = await readImports(root);
-  let imports: unknown;
-  try {
-    imports = text === undefined ? undefined : JSON.parse(text);
-  } catch {
-    imports = undefined;
-  }
-
-  const catalogued = Object.keys(
-    imports && typeof imports === "object" && !Array.isArray(imports)
-      ? (imports as Record<string, string>)
-      : (pkgJson.dependencies ?? {})
-  );
-  const provided = Object.keys(pkgJson.dependencies ?? {}).filter(
-    (name) => placementFor(name, config) === "skip"
-  );
+export function externals(result: BuildResult): Externals {
+  const resolved = Object.keys(result.imports);
+  const config = result.config;
 
   return {
-    names: [...new Set([...catalogued, ...provided])],
+    names: [...new Set([...resolved, ...result.skipped])],
     match(id) {
       if (id.startsWith("node:")) return true;
       const name = packageName(id);
       if (name === undefined) return false;
-      if (placementFor(name, config) === "skip") return true;
-      // A subpath of a catalogued package is catalogued too: the map entry
-      // resolves the package, the rest of the path rides along.
-      return catalogued.some(
+      const placement = placementFor(name, config);
+      if (placement === "skip") return true;
+      if (placement === "bundle") return false;
+      // A subpath of a resolved package is resolved too: the map entry points
+      // at the package, the rest of the path rides along.
+      return resolved.some(
         (key) => id === key || id.startsWith(key.endsWith("/") ? key : `${key}/`)
       );
     },

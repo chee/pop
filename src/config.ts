@@ -1,9 +1,10 @@
-export type Placement = "share" | "local" | "skip";
+export type Placement = "catalog" | "local" | "bundle" | "skip";
 
 /** pop.json — how this package wants its dependencies handled. */
 export type PopConfig = {
-  share: string[];
+  catalog: string[];
   local: string[];
+  bundle: string[];
   skip: string[];
   env?: string[];
 };
@@ -20,13 +21,13 @@ const DEFAULT_SKIP = [
   "@inkandswitch/patchwork-*",
 ];
 
-export const EMPTY: PopConfig = { share: [], local: [], skip: [] };
+export const EMPTY: PopConfig = { catalog: [], local: [], bundle: [], skip: [] };
 
 const POP_JSON = `pop.json:
 
   {
-    "catalog": {
-      "local": ["fussy-lib"],
+    "imports": {
+      "catalog": ["solid-js", "@codemirror/*"],
       "skip": ["provided-by-the-page"]
     }
   }`;
@@ -75,30 +76,31 @@ function patterns(value: unknown, field: string): string[] {
   if (value === undefined) return [];
   if (!Array.isArray(value) || value.some((v) => typeof v !== "string")) {
     throw new ConfigError(
-      `catalog.${field} in pop.json must be an array of package names,` +
+      `imports.${field} in pop.json must be an array of package names,` +
         ` e.g. ["lodash", "@scope/*"]`
     );
   }
   return value as string[];
 }
 
-/** Everything about the catalog sits under one key, leaving room for others. */
+/** Everything about imports sits under one key, leaving room for others. */
 export function readPopConfig(json: unknown): PopConfig {
   if (json === undefined) return EMPTY;
   if (!isObject(json)) {
     throw new ConfigError(`pop.json must be an object.\n\n  ${POP_JSON}`);
   }
-  const catalog = json.catalog ?? {};
-  if (!isObject(catalog)) {
+  const imports = json.imports ?? {};
+  if (!isObject(imports)) {
     throw new ConfigError(
-      `pop.json "catalog" must be an object.\n\n  ${POP_JSON}`
+      `pop.json "imports" must be an object.\n\n  ${POP_JSON}`
     );
   }
   return {
-    share: patterns(catalog.share, "share"),
-    local: patterns(catalog.local, "local"),
-    skip: patterns(catalog.skip, "skip"),
-    env: catalog.env as string[] | undefined,
+    catalog: patterns(imports.catalog, "catalog"),
+    local: patterns(imports.local, "local"),
+    bundle: patterns(imports.bundle, "bundle"),
+    skip: patterns(imports.skip, "skip"),
+    env: imports.env as string[] | undefined,
   };
 }
 
@@ -141,13 +143,16 @@ function matches(pattern: string, name: string): boolean {
 export function placementFor(name: string, config: PopConfig): Placement {
   const rules: [string, Placement][] = [
     ...DEFAULT_SKIP.map((p) => [p, "skip"] as [string, Placement]),
-    ...config.share.map((p) => [p, "share"] as [string, Placement]),
+    ...config.catalog.map((p) => [p, "catalog"] as [string, Placement]),
     ...config.local.map((p) => [p, "local"] as [string, Placement]),
+    ...config.bundle.map((p) => [p, "bundle"] as [string, Placement]),
     ...config.skip.map((p) => [p, "skip"] as [string, Placement]),
   ];
   // Longest pattern wins, so an exact name beats a wildcard, and a rule from
   // pop.json beats a default of the same length.
-  let best: Placement = "share";
+  // Sharing is the exception: a package goes into the catalog only when
+  // pop.json asks it to. Everything else is the bundler's to inline.
+  let best: Placement = "bundle";
   let length = -1;
   for (const [pattern, placement] of rules) {
     if (matches(pattern, name) && pattern.length >= length) {

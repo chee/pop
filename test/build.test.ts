@@ -41,6 +41,7 @@ before(async () => {
     },
     patchwork: { catalog: CATALOG },
   });
+  await popJson(dir, { imports: { catalog: ["a", "b", "c", "legacy"] } });
 
   await pkg(
     join(nm, "a"),
@@ -175,6 +176,7 @@ test("nested directories become nested trees", async () => {
     dependencies: { deep: "^1.0.0" },
     patchwork: { catalog: CATALOG },
   });
+  await popJson(nested, { imports: { catalog: ["deep"] } });
   await pkg(join(nested, "node_modules", "deep"), {
     name: "deep",
     version: "1.0.0",
@@ -205,25 +207,73 @@ test("scopes.json is in the catalog doc and holds no global imports", async () =
   assert.ok(Object.keys(scopes).every((k) => k.startsWith(PREFIX)));
 });
 
-test("local placement pins this project's installed version", async () => {
-  const local = await mkdtemp(join(tmpdir(), "pop-local-"));
-  await pkg(local, {
+test("bundle is the default: not catalogued, not in the map", async () => {
+  const own = await mkdtemp(join(tmpdir(), "pop-bundle-"));
+  await pkg(own, {
     name: "tool",
     version: "0.0.0",
     type: "module",
     dependencies: { c: "^1.0.0" },
     patchwork: { catalog: CATALOG },
   });
-  await popJson(local, { catalog: { local: ["c"] } });
   await pkg(
-    join(local, "node_modules", "c"),
+    join(own, "node_modules", "c"),
     { name: "c", version: "1.2.3", type: "module", exports: { ".": "./index.js" } },
     { "index.js": "export const c = 1;\n" }
   );
-  const { imports, packages } = await build({ root: local });
-  assert.equal(imports["c"], `${PREFIX}c@1.2.3/index.js`);
+  const { imports, packages, outgoing, bundled } = await build({ root: own });
+  assert.deepEqual(bundled, ["c"]);
+  assert.deepEqual(imports, {});
+  assert.equal(packages.size, 0, "nothing was materialised");
+  // nothing is shared, so nothing can clash with the catalog
+  assert.deepEqual([...outgoing.keys()], []);
+  await rm(own, { recursive: true, force: true });
+});
+
+test("local goes to the build directory, at a relative url", async () => {
+  const beside = await mkdtemp(join(tmpdir(), "pop-local-"));
+  await pkg(beside, {
+    name: "tool",
+    version: "0.0.0",
+    type: "module",
+    dependencies: { c: "^1.0.0" },
+    patchwork: { catalog: CATALOG },
+  });
+  await popJson(beside, { imports: { local: ["c"] } });
+  await pkg(
+    join(beside, "node_modules", "c"),
+    { name: "c", version: "1.2.3", type: "module", exports: { ".": "./index.js" } },
+    { "index.js": "export const c = 1;\n" }
+  );
+
+  const { imports, packages, catalogTree, localFiles } = await build({ root: beside });
+  assert.equal(imports["c"], "./packages/c@1.2.3/index.js");
   assert.equal(packages.get("c@1.2.3")?.placement, "local");
-  await rm(local, { recursive: true, force: true });
+  assert.ok(localFiles.has("c@1.2.3/index.js"));
+  // it is emitted beside imports.json, so it is not the catalog's to carry
+  assert.ok(!catalogTree.packages.has("c@1.2.3"));
+  await rm(beside, { recursive: true, force: true });
+});
+
+test("a catalogued package is the one that can clash", async () => {
+  const shared = await mkdtemp(join(tmpdir(), "pop-shared-"));
+  await pkg(shared, {
+    name: "tool",
+    version: "0.0.0",
+    type: "module",
+    dependencies: { c: "^1.0.0" },
+    patchwork: { catalog: CATALOG },
+  });
+  await popJson(shared, { imports: { catalog: ["c"] } });
+  await pkg(
+    join(shared, "node_modules", "c"),
+    { name: "c", version: "1.2.3", type: "module", exports: { ".": "./index.js" } },
+    { "index.js": "export const c = 1;\n" }
+  );
+  const { packages, outgoing } = await build({ root: shared });
+  assert.equal(packages.get("c@1.2.3")?.placement, "catalog");
+  assert.deepEqual(outgoing.get("c"), ["1.2.3"]);
+  await rm(shared, { recursive: true, force: true });
 });
 
 test("works with no pop.json at all", async () => {
@@ -249,16 +299,16 @@ test("rejects a malformed pop.json list instead of ignoring it", async () => {
     dependencies: {},
     patchwork: { catalog: CATALOG },
   });
-  await popJson(bad, { catalog: { local: "c" } });
+  await popJson(bad, { imports: { catalog: "c" } });
   await assert.rejects(() => build({ root: bad }), (error: unknown) => {
     assert.ok(error instanceof ConfigError);
-    assert.match(String(error), /catalog\.local in pop\.json must be an array/);
+    assert.match(String(error), /imports\.catalog in pop\.json must be an array/);
     return true;
   });
   await rm(bad, { recursive: true, force: true });
 });
 
-test("share overrides a default skip", async () => {
+test("catalog overrides a default skip", async () => {
   const forced = await mkdtemp(join(tmpdir(), "pop-share-"));
   await pkg(forced, {
     name: "tool",
@@ -267,7 +317,7 @@ test("share overrides a default skip", async () => {
     dependencies: { "@automerge/automerge-repo": "^2.0.0" },
     patchwork: { catalog: CATALOG },
   });
-  await popJson(forced, { catalog: { share: ["@automerge/automerge-repo"] } });
+  await popJson(forced, { imports: { catalog: ["@automerge/automerge-repo"] } });
   await pkg(
     join(forced, "node_modules", "@automerge", "automerge-repo"),
     { name: "@automerge/automerge-repo", version: "2.0.0", type: "module", exports: { ".": "./index.js" } },
@@ -303,6 +353,7 @@ test("a package may import a node: builtin", async () => {
     dependencies: { "reads-files": "^1.0.0" },
     patchwork: { catalog: CATALOG },
   });
+  await popJson(withNode, { imports: { catalog: ["reads-files"] } });
   await pkg(
     join(withNode, "node_modules", "reads-files"),
     { name: "reads-files", version: "1.0.0", type: "module", exports: { ".": "./index.js" } },
@@ -322,6 +373,7 @@ test("stages a scoped package without writing over its directory", async () => {
     dependencies: { "@codemirror/state": "^6.0.0" },
     patchwork: { catalog: CATALOG },
   });
+  await popJson(scoped, { imports: { catalog: ["@codemirror/*"] } });
   await pkg(
     join(scoped, "node_modules", "@codemirror", "state"),
     {

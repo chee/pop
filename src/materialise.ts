@@ -56,8 +56,14 @@ export function isResolvable(spec: string): boolean {
 
 /**
  * Walk the dependency graph, keyed by name@version so two versions are two
- * entries. A skipped package is not walked into: the runtime provides it, so
- * its subtree is not ours to catalogue.
+ * entries.
+ *
+ * Only `catalog` and `local` dependencies are roots. A `bundle` one — the
+ * default — is the bundler's to inline, and a `skip` one is the page's, so
+ * neither is materialised. But whatever a root *needs* is materialised
+ * regardless of how it is listed: a catalogued package that can't resolve its
+ * own imports is no use to anyone. That is what the placement travels down the
+ * queue for, and why catalog wins when a package is reached both ways.
  */
 export async function collect(
   rootDir: string,
@@ -66,23 +72,37 @@ export async function collect(
   const found = new Map<string, Pkg>();
   const root = await readJson(join(rootDir, "package.json"));
   const queue = Object.entries((root.dependencies ?? {}) as Record<string, string>)
-    .filter(([name, spec]) => isResolvable(spec) && placementFor(name, config) !== "skip")
-    .map(([name]) => ({ name, from: rootDir }));
+    .filter(([, spec]) => isResolvable(spec))
+    .map(([name]) => ({ name, from: rootDir, carried: placementFor(name, config) }))
+    .filter(({ carried }) => carried === "catalog" || carried === "local");
 
-  const seen = new Set<string>();
   while (queue.length) {
-    const { name, from } = queue.shift()!;
+    const { name, from, carried } = queue.shift()!;
     const dir = await findPackage(name, from);
-    if (!dir || seen.has(dir)) continue;
-    seen.add(dir);
+    if (!dir) continue;
 
     const pkg = await readJson(join(dir, "package.json"));
     if (typeof pkg.version !== "string") continue;
-    found.set(`${pkg.name}@${pkg.version}`, {
+    const key = `${pkg.name}@${pkg.version}`;
+
+    // A package reached from a catalogued one is catalogued, however it is
+    // listed: the package that needs it has to be able to resolve it.
+    const own = placementFor(pkg.name, config);
+    const placement: Placement =
+      own === "catalog" || carried === "catalog" ? "catalog" : "local";
+
+    // Seen already, and not being promoted out of the build directory into the
+    // catalog — in which case its subtree is walked again to follow it.
+    const already = found.get(key);
+    if (already && (already.placement === placement || already.placement === "catalog")) {
+      continue;
+    }
+
+    found.set(key, {
       name: pkg.name,
       version: pkg.version,
       dir,
-      placement: placementFor(pkg.name, config),
+      placement,
     });
 
     const deps = {
@@ -93,7 +113,7 @@ export async function collect(
     for (const [dep, spec] of Object.entries(deps)) {
       if (!isResolvable(spec)) continue;
       if (placementFor(dep, config) === "skip") continue;
-      queue.push({ name: dep, from: dir });
+      queue.push({ name: dep, from: dir, carried: placement });
     }
   }
   return found;

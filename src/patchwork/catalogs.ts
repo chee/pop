@@ -160,19 +160,15 @@ export async function installPackage(packageUrl: string): Promise<void> {
       await installCatalog(catalog);
     }
 
-    // Only ask for imports.json when the package says it has one. Asking
-    // every package and taking the 404 makes the automerge worker log a
-    // resolution failure per package per load, which drowns everything else.
+    // The export says where it is, if the package bothered to say. Otherwise
+    // ask for the usual place anyway and swallow the 404: a package with an
+    // imports.json and no export for it still deserves to resolve.
     const declared = pkg?.exports?.["./imports.json"];
-    if (declared === undefined) {
-      entry.imports = 0;
-    } else {
-      const at = typeof declared === "string" ? declared : "imports.json";
-      const imports = await fetchJson(new URL(at, base).href);
-      entry.imports = isMap(imports) ? Object.keys(imports).length : 0;
-      if (isMap(imports) && entry.imports) {
-        injectScopes({ [base.pathname]: imports }, base.pathname);
-      }
+    const at = typeof declared === "string" ? declared : "imports.json";
+    const imports = await fetchJson(new URL(at, base).href);
+    entry.imports = isMap(imports) ? Object.keys(imports).length : 0;
+    if (isMap(imports) && entry.imports) {
+      injectScopes({ [base.pathname]: imports }, base.pathname);
     }
   } catch (error) {
     entry.error = String(error);

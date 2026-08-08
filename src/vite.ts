@@ -7,21 +7,24 @@
  * export default { plugins: [pop()] }
  * ```
  *
- * What it externalises, and why, is in ./externals.ts.
+ * It runs the same build `pop imports emit` runs, rather than reading the
+ * imports.json lying around: that file is the last build's answer, and this
+ * build is about to replace it. What it externalises, and why, is in
+ * ./externals.ts.
  */
 
 import process from "node:process";
-import { mkdir, writeFile } from "node:fs/promises";
-import { dirname, relative, resolve } from "node:path";
+import { resolve } from "node:path";
+import { build, writeImports, type BuildResult } from "./index.ts";
 import { externals } from "./externals.ts";
-import { importsAt, readImports, undeclared } from "./imports.ts";
+import { undeclared } from "./imports.ts";
 
 export type PopViteOptions = {
-  /** Where package.json, pop.json and imports.json live. Defaults to vite's root. */
+  /** Where package.json, pop.json and node_modules live. Defaults to vite's root. */
   root?: string;
   /** Extra bare specifiers to leave alone. */
   external?: string[];
-  /** Keep imports.json where the exports say. On by default. */
+  /** Write imports.json, and the local packages beside it. On by default. */
   imports?: boolean;
 };
 
@@ -48,15 +51,17 @@ function already(
 export default function pop(options: PopViteOptions = {}) {
   let root = resolve(options.root ?? process.cwd());
   let outDir = "dist";
-  // Read before the build empties the output directory it may be sitting in.
-  let pending: Promise<string | undefined> = readImports(root);
+  let pending: Promise<BuildResult> | undefined;
 
   return {
     name: "pop",
     enforce: "pre" as const,
+
     async config(config: any) {
       root = resolve(options.root ?? config.root ?? process.cwd());
-      const { names, match } = await externals(root);
+      pending = build({ root });
+
+      const { names, match } = externals(await pending);
       const extra = new Set(options.external ?? []);
       const previous: RollupExternal = config.build?.rollupOptions?.external;
 
@@ -76,30 +81,22 @@ export default function pop(options: PopViteOptions = {}) {
       };
     },
 
-    // Awaited by vite, and awaiting the read here is the point: the build is
-    // about to empty the directory the file may be sitting in.
-    async configResolved(config: any) {
-      root = resolve(options.root ?? config.root ?? process.cwd());
+    configResolved(config: any) {
       outDir = config.build?.outDir ?? outDir;
-      pending = Promise.resolve(await readImports(root));
     },
 
-    // writeBundle, not generateBundle: the file goes where the exports say,
+    // writeBundle, not generateBundle: imports.json goes where the exports say,
     // which may be outside the bundle entirely, and the output directory has
     // been emptied by now.
     async writeBundle(this: any) {
-      if (options.imports === false) return;
-      const source = await pending;
-      if (source === undefined) return;
-
-      const { at, declared } = await importsAt(root);
-      const target = declared
-        ? resolve(root, at)
-        : resolve(root, outDir, "imports.json");
-      await mkdir(dirname(target), { recursive: true });
-      await writeFile(target, source);
-
-      if (!declared) this.warn(`pop: ${undeclared(`./${relative(root, target)}`)}`);
+      if (options.imports === false || !pending) return;
+      const result = await pending;
+      const { at, declared, local } = await writeImports(result, root, {
+        at: `./${outDir}/imports.json`,
+        declare: false,
+      });
+      this.info?.(`pop: ${at}${local ? `, ${local} local file(s)` : ""}`);
+      if (!declared) this.warn(`pop: ${undeclared(at)}`);
     },
   };
 }
