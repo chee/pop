@@ -1,0 +1,46 @@
+{
+  "name": "@chee/pop",
+  "version": "0.0.0",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts",
+    "./systray": "./src/patchwork/systray.ts",
+    "./vite": "./src/vite.ts",
+    "./esbuild": "./src/esbuild.ts"
+  },
+  "tasks": {
+    "pop": "deno run --allow-read --allow-write --allow-env --allow-net --allow-run --allow-sys src/cli.ts",
+    "test": "deno test --conditions browser --allow-read --allow-write --allow-env --allow-net --allow-run --allow-sys",
+    "check": "deno check src/*.ts src/patchwork/*.ts",
+    "build": "deno run --allow-read --allow-write --allow-env --allow-run --allow-sys src/build.ts"
+  },
+  "imports": {
+    "@automerge/automerge": "npm:@automerge/automerge@^3.3.2",
+    "@automerge/automerge-repo": "npm:@automerge/automerge-repo@^2.6.0-subduction.47",
+    "@automerge/automerge-subduction": "npm:@automerge/automerge-subduction@^0.16.1",
+    "@jspm/generator": "npm:@jspm/generator@^2.16.3",
+    "cjs-module-lexer": "npm:cjs-module-lexer@^2.2.0",
+    "es-module-lexer": "npm:es-module-lexer@^1.7.0",
+    "esbuild": "npm:esbuild@^0.25.12",
+    "semver": "npm:semver@^7.6.3",
+    "jsdom": "npm:jsdom@^26.0.0",
+    "solid-js": "npm:solid-js@^1.9.9",
+    "solid-js/": "npm:/solid-js@^1.9.9/",
+    "@types/semver": "npm:@types/semver@^7.5.8"
+  },
+  "nodeModulesDir": "auto",
+  "compilerOptions": {
+    "lib": [
+      "deno.ns",
+      "dom",
+      "esnext"
+    ],
+    "strict": true
+  },
+  "fmt": {
+    "exclude": [
+      "catalog",
+      "node_modules"
+    ]
+  }
+}

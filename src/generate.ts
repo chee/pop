@@ -1,96 +1,86 @@
 import http from "node:http";
-import { readFile } from "node:fs/promises";
-import { join, extname } from "node:path";
 import { Generator } from "@jspm/generator";
 import semver from "semver";
-import { catalogContents } from "./materialise.ts";
+import { contents, type Files } from "./materialise.ts";
 
 export type Maps = {
   imports: Record<string, string>;
   scopes: Record<string, Record<string, string>>;
 };
 
-const MIME: Record<string, string> = {
-  ".js": "text/javascript",
-  ".mjs": "text/javascript",
-  ".cjs": "text/javascript",
-  ".json": "application/json",
-  ".wasm": "application/wasm",
-  ".css": "text/css",
-};
-
-/**
- * jspm fetches every URL it traces, so the catalog is served locally while the
- * map is generated and the emitted root-relative paths are re-prefixed after.
- */
-async function serve(dir: string) {
-  const server = http.createServer(async (req, res) => {
-    const path = decodeURIComponent((req.url ?? "/").split("?")[0]);
-    try {
-      const body = await readFile(join(dir, path));
-      res
-        .writeHead(200, { "content-type": MIME[extname(path)] ?? "text/plain" })
-        .end(body);
-    } catch {
+/** jspm fetches everything it traces, so the in-memory catalog is served to it. */
+async function serve(files: Files) {
+  const server = http.createServer((req, res) => {
+    const path = decodeURIComponent((req.url ?? "/").split("?")[0]).replace(/^\//, "");
+    const file = files.get(path);
+    if (!file) {
       res.writeHead(404).end();
+      return;
     }
+    res.writeHead(200, { "content-type": file.mimeType }).end(file.content);
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
   const { port } = server.address() as { port: number };
   return { origin: `http://127.0.0.1:${port}/`, close: () => server.close() };
 }
 
-function catalogProvider(origin: string, available: Record<string, string[]>) {
+function provider(
+  origin: string,
+  available: Record<string, string[]>,
+  pinned: Record<string, string>
+) {
   return {
-    ownsUrl(url: string) {
-      return url.startsWith(origin);
-    },
-    pkgToUrl(pkg: { name: string; version: string }) {
-      return `${origin}${pkg.name}@${pkg.version}/` as `${string}/`;
-    },
+    ownsUrl: (url: string) => url.startsWith(origin),
+    pkgToUrl: (pkg: { name: string; version: string }) =>
+      `${origin}${pkg.name}@${pkg.version}/` as `${string}/`,
     parseUrlPkg(url: string) {
       if (!url.startsWith(origin)) return null;
       const rest = url.slice(origin.length);
-      const scoped = rest.startsWith("@");
-      const seg = rest.split("/").slice(0, scoped ? 2 : 1).join("/");
+      const seg = rest
+        .split("/")
+        .slice(0, rest.startsWith("@") ? 2 : 1)
+        .join("/");
       const at = seg.lastIndexOf("@");
       if (at <= 0) return null;
-      return {
-        registry: "npm",
-        name: seg.slice(0, at),
-        version: seg.slice(at + 1),
-      };
+      return { registry: "npm", name: seg.slice(0, at), version: seg.slice(at + 1) };
     },
-    // The catalog is the source of truth: prefer a version already in it, so
-    // packages converge on one copy instead of each pinning its own.
+    // `local` packages take the version this project installed. Everything else
+    // takes whatever the catalog already holds, so packages converge instead of
+    // each pinning its own copy.
     async resolveLatestTarget(target: { name: string; range?: unknown }) {
       const versions = available[target.name];
       if (!versions?.length) return null;
+      const local = pinned[target.name];
+      if (local && versions.includes(local)) {
+        return { registry: "npm", name: target.name, version: local };
+      }
       const range = String(target.range ?? "*");
-      const match =
-        semver.maxSatisfying(versions, range === "*" ? "*" : range, {
-          includePrerelease: true,
-        }) ?? semver.rsort(versions.slice())[0];
-      return { registry: "npm", name: target.name, version: match };
+      const version =
+        semver.maxSatisfying(versions, range, { includePrerelease: true }) ??
+        semver.rsort(versions.slice())[0];
+      return { registry: "npm", name: target.name, version };
     },
   };
 }
 
 export async function generate(
-  catalogDir: string,
+  files: Files,
   targets: string[],
   catalogPath: string,
-  env: string[]
+  env: string[],
+  pinned: Record<string, string> = {},
+  ignore: (specifier: string) => boolean = () => false
 ): Promise<Maps> {
-  const available = await catalogContents(catalogDir);
-  const { origin, close } = await serve(catalogDir);
+  if (!targets.length) return { imports: {}, scopes: {} };
+  const { origin, close } = await serve(files);
   try {
     const generator = new Generator({
       mapUrl: origin,
       rootUrl: origin,
       defaultProvider: "catalog",
-      customProviders: { catalog: catalogProvider(origin, available) },
+      customProviders: { catalog: provider(origin, contents(files), pinned) },
       env,
+      ignore: (specifier: string) => ignore(specifier),
     });
     await generator.install(targets);
     return reroot(generator.getMap() as Maps, catalogPath);
@@ -99,19 +89,17 @@ export async function generate(
   }
 }
 
-/** Root-relative output from the local server becomes catalog-relative. */
 function reroot(map: Maps, catalogPath: string): Maps {
   const prefix = catalogPath.endsWith("/") ? catalogPath : `${catalogPath}/`;
-  const at = (url: string) =>
-    url.startsWith("/") ? prefix + url.slice(1) : url;
-  const mapValues = (o: Record<string, string> = {}) =>
+  const at = (url: string) => (url.startsWith("/") ? prefix + url.slice(1) : url);
+  const values = (o: Record<string, string> = {}) =>
     Object.fromEntries(Object.entries(o).map(([k, v]) => [k, at(v)]));
   return {
-    imports: mapValues(map.imports),
+    imports: values(map.imports),
     scopes: Object.fromEntries(
       Object.entries(map.scopes ?? {}).map(([scope, imports]) => [
         at(scope),
-        mapValues(imports),
+        values(imports),
       ])
     ),
   };

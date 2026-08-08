@@ -1,3 +1,6 @@
 node_modules
 catalog
 imports.json
+tool
+dist
+.pushwork

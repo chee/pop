@@ -1,0 +1,10 @@
+#!/bin/sh
+# pop — run the CLI under deno with the permissions it actually needs.
+#
+#   read/write  node_modules, the staging dir, imports.json, package.json
+#   env         NO_COLOR, DEBUG, PATCHWORK_SYNC_SERVER
+#   net         the sync server, and 127.0.0.1 while jspm traces the catalog
+#   run/sys     esbuild spawns its own binary
+set -e
+here=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+exec deno run -A "$here/src/cli.ts" "$@"
