@@ -15,9 +15,19 @@
  * map only affects modules loaded *after* it is inserted, so a package that
  * came up before its scope did is the failure mode worth being able to see.
  *
+ * Packages with long (automerge-repo 3) ids are read through the tray's own
+ * automerge-repo 3 node instead of over http, since the page's service worker
+ * resolves with automerge-repo 2 (see ./repo3/). Their plugins go into the
+ * page's package database from their `package.json`, and the tray answers the
+ * service worker's requests for their files.
+ *
  * This exists as a tool rather than in the loader so the behaviour can ship
  * without being core, and so it can be replaced by anyone who disagrees with it.
  */
+
+import { isLongAutomergeUrl } from "./repo3/ids.ts";
+import { type Answerer, isLongRequest, serveHandoffs } from "./repo3/serve.ts";
+import { scopesWithRepo3, withRepo3 } from "./repo3/shared.ts";
 
 export type PackageState = {
   url: string;
@@ -25,6 +35,10 @@ export type PackageState = {
   catalog?: string;
   imports?: number;
   error?: string;
+  /** Read through the tray's automerge-repo 3 node. */
+  repo3?: boolean;
+  /** For a repo 3 package, the heads last read. */
+  version?: string;
 };
 
 export type CatalogState = {
@@ -33,9 +47,20 @@ export type CatalogState = {
   error?: string;
 };
 
+export type Repo3State = {
+  status: "starting" | "ready" | "failed";
+  /** Whose key it signs with: the user's, or the tray's own. */
+  identity?: "you" | "tray";
+  network?: string;
+  warnings: string[];
+  error?: string;
+};
+
 export type State = {
   catalogs: CatalogState[];
   packages: PackageState[];
+  /** Undefined until a long id turns up. */
+  repo3?: Repo3State;
 };
 
 type SettingsDoc = { modules?: string[] };
@@ -46,16 +71,70 @@ type SettingsHandle = {
   off?: (event: "change", listener: () => void) => void;
 };
 
+/** The page's package database (patchwork-filesystem's PackageDatabase). */
+type PackageDatabaseLike = {
+  add(entry: {
+    key: string;
+    version: string;
+    importUrl: string;
+    base?: string;
+    packageJson?: Record<string, unknown>;
+    plugins: Array<Record<string, unknown>>;
+    addedBy: { by: "package-list"; entry: string };
+  }): unknown;
+  get?(key: string): { version: string } | undefined;
+  announce?(key: string): void;
+};
+
 type ModuleWatcherLike = {
   doneLoading?: Promise<void>;
   handles?: Record<string, SettingsHandle>;
   staticManifests?: Record<string, SettingsDoc>;
+  database?: PackageDatabaseLike;
 };
 
 const packages = new Map<string, PackageState>();
 const catalogs = new Map<string, CatalogState>();
 const injected = new Set<string>();
 const listeners = new Set<() => void>();
+let repo3: Repo3State | undefined;
+const repo3Watches = new Map<string, () => void>();
+
+const loadRepo3 = () => import("./repo3/index.ts");
+
+/** The repo 3 node, started (and its state kept for the tray) on first use. */
+async function repo3Node() {
+  if (!repo3) {
+    console.log("pop: starting repo 3");
+    repo3 = { status: "starting", warnings: [] };
+    changed();
+  }
+  try {
+    const module = await loadRepo3().catch((error) => {
+      throw new Error(`couldn't load the repo 3 chunk: ${error}`, { cause: error });
+    });
+    const node = await module.node();
+    if (repo3.status !== "ready") {
+      repo3 = {
+        status: "ready",
+        identity: node.identity,
+        network: node.network.status,
+        warnings: node.warnings,
+      };
+      node.network.subscribe((status) => {
+        if (repo3) repo3.network = status;
+        changed();
+      });
+      changed();
+    }
+    return module;
+  } catch (error) {
+    console.error("pop: repo 3 failed", error);
+    repo3 = { status: "failed", warnings: [], error: String(error) };
+    changed();
+    throw error;
+  }
+}
 
 function changed(): void {
   for (const listener of listeners) listener();
@@ -75,6 +154,7 @@ export function state(): State {
     packages: [...packages.values()].sort((a, b) =>
       by(a.name ?? a.url, b.name ?? b.url)
     ),
+    repo3: repo3 && { ...repo3 },
   };
 }
 
@@ -127,15 +207,23 @@ export async function installCatalog(catalog: string): Promise<void> {
   changed();
 
   const path = catalogPath(catalog);
+  const long = isLongAutomergeUrl(catalog);
   try {
-    const scopes = await fetchJson(
-      new URL("scopes.json", new URL(path, documentBaseOrigin())).href
-    );
+    const scopes = long
+      ? await (await repo3Node()).readJson(catalog, ["scopes.json"])
+      : await fetchJson(
+        new URL("scopes.json", new URL(path, documentBaseOrigin())).href
+      );
     if (!isMap(scopes)) {
       entry.error = "no scopes.json";
+      // its packages are repo 3's all the same
+      if (long) injectScopes(scopesWithRepo3({}, path), path);
     } else {
       entry.scopes = Object.keys(scopes).length;
-      injectScopes(scopes, path);
+      // a long-id catalog is only read by repo 3 packages, so everything in it
+      // gets the tray's repo 3 too
+      injectScopes(long ? scopesWithRepo3(scopes, path) : scopes, path);
+      if (long) console.log(`pop: repo 3 imports for catalog ${catalog} and its ${entry.scopes} scopes`);
     }
   } catch (error) {
     entry.error = String(error);
@@ -148,6 +236,7 @@ export async function installPackage(packageUrl: string): Promise<void> {
   const entry: PackageState = { url: packageUrl };
   packages.set(packageUrl, entry);
   changed();
+  if (isLongAutomergeUrl(packageUrl)) return installRepo3Package(entry);
 
   const base = new URL(catalogPath(packageUrl), documentBaseOrigin());
   try {
@@ -174,6 +263,101 @@ export async function installPackage(packageUrl: string): Promise<void> {
     entry.error = String(error);
   }
   changed();
+}
+
+/**
+ * A long-id package, read through automerge-repo 3: its catalog and its
+ * imports as for any other package, and its plugins into the page's package
+ * database. Read again whenever its document changes.
+ */
+async function installRepo3Package(entry: PackageState): Promise<void> {
+  entry.repo3 = true;
+  const install = async () => {
+    const module = await repo3Node();
+    const pkg = await module.read(entry.url);
+    if (pkg.version === entry.version) return;
+    entry.version = pkg.version;
+    if (typeof pkg.packageJson.name === "string") entry.name = pkg.packageJson.name;
+
+    const catalog = pkg.packageJson.patchwork?.catalog;
+    if (typeof catalog === "string" && catalog.startsWith("automerge:")) {
+      entry.catalog = catalog;
+      await installCatalog(catalog);
+    }
+
+    // Its own imports, and always the tray's repo 3 stack for the bare names
+    // the page's map gives repo 2. Modules load from the pinned path the
+    // service worker redirects to; the bare one is for anything that asks for
+    // the package by its id.
+    entry.imports = pkg.imports ? Object.keys(pkg.imports).length : 0;
+    const imports = withRepo3(pkg.imports);
+    const pinned = new URL(pkg.base).pathname;
+    const bare = catalogPath(pkg.key);
+    injectScopes({ [pinned]: imports }, pinned);
+    injectScopes({ [bare]: imports }, bare);
+    console.log(`pop: repo 3 imports for ${entry.name ?? entry.url} at ${pinned} and ${bare}`, imports);
+
+    // A package whose plugins are in its entry module rather than its
+    // package.json is the page's to add: its ModuleWatcher imports the entry
+    // through the service worker, which this answers.
+    const database = moduleWatcher()?.database;
+    if (database && pkg.plugins.length) {
+      const isNew = database.get?.(pkg.key)?.version !== pkg.version;
+      database.add({
+        key: pkg.key,
+        version: pkg.version,
+        importUrl: pkg.importUrl,
+        base: pkg.base,
+        packageJson: pkg.packageJson,
+        plugins: pkg.plugins,
+        addedBy: { by: "package-list", entry: entry.url },
+      });
+      if (isNew) database.announce?.(pkg.key);
+    }
+  };
+
+  try {
+    await install();
+    entry.error = undefined;
+  } catch (error) {
+    entry.error = String(error);
+  }
+  changed();
+
+  if (!repo3Watches.has(entry.url)) {
+    const module = await loadRepo3();
+    repo3Watches.set(
+      entry.url,
+      module.watch(entry.url, () =>
+        void install()
+          .then(() => (entry.error = undefined))
+          .catch((error) => (entry.error = String(error)))
+          .finally(changed)
+      ),
+    );
+  }
+}
+
+/** Answers the service worker for long ids, loading repo 3 if it isn't yet. */
+const answerer: Answerer = {
+  answers: isLongRequest,
+  answer: async (message) => (await repo3Node()).answerer.answer(message),
+};
+
+let serving: { stop: () => void; count: number } | undefined;
+
+/** Answer the service worker's long-id requests while anything is watching. */
+function serve(): () => void {
+  serving ??= { stop: serveHandoffs(answerer), count: 0 };
+  serving.count++;
+  let stopped = false;
+  return () => {
+    if (stopped || !serving) return;
+    stopped = true;
+    if (--serving.count > 0) return;
+    serving.stop();
+    serving = undefined;
+  };
 }
 
 /**
@@ -218,6 +402,7 @@ export async function sync(): Promise<void> {
 export function watch(): () => void {
   let stopped = false;
   const attached = new Set<SettingsHandle>();
+  const stopServing = serve();
 
   const refresh = async () => {
     if (stopped) return;
@@ -231,10 +416,16 @@ export function watch(): () => void {
   };
   const listener = () => void refresh();
 
+  // up front rather than on the first long id, so `window.__repo` is there to
+  // poke at and the first request doesn't wait for the wasm; only where its
+  // storage can be, which every browser is (and a test's fake DOM isn't)
+  if ("indexedDB" in globalThis) void repo3Node().catch(() => {});
+  else console.log("pop: no IndexedDB here, so repo 3 waits for a long id");
   void refresh();
 
   return () => {
     stopped = true;
+    stopServing();
     for (const handle of attached) handle.off?.("change", listener);
   };
 }

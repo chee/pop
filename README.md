@@ -129,6 +129,35 @@ we have a patchwork system-tray tool (later this should be part of the system)
 that takes care of injecting importmap scopes for package `imports.json` and
 catalogs.
 
+it also runs packages that live in automerge-repo 3, on a patchwork that is
+still on automerge-repo 2. a module url with a long (32-byte) id is read
+through the tray's own repo 3 node (`src/patchwork/repo3/`), connected to
+`wss://staging.subduction.sync.inkandswitch.com` on a `KeyhiveBackend`:
+
+- it signs as you, with the keypair the page's `window.hive` holds, or as a
+  key of its own if the page has no keyhive
+- it imports the public read and edit keys alphaville ships, so anything made
+  public to patchwork (`pushwork --public-access read`) opens too
+- a package's `patchwork.plugins` go into the page's package database
+- it answers the service worker for long ids, both the requests it posts to
+  the tab and those it broadcasts on `@patchwork/handoff`, the way the
+  bootloader's resolver would. the page's own resolver would answer those
+  with automerge-repo 2 and fail, so the tray takes the reply port first
+- a long-id package gets the tray's own repo 3 stack for the names the page
+  maps to repo 2: `@automerge/automerge-repo` (and `/slim`, `/sedimentree`),
+  `@automerge/automerge`, `@automerge/automerge-repo-keyhive`,
+  `@automerge/automerge-repo-subduction` and its websocket and indexeddb
+  adapters, `@keyhive/keyhive`, `@automerge/subduction`. they're scoped to the
+  package's paths (and to the whole of a long-id catalog), and they win over
+  the package's own imports.json, so a tool's `Repo` is `window.__repo`'s.
+  their init functions wait for the tray's wasm and start nothing
+
+the repo 3 stack is a chunk of its own (~700kB), started when the tray loads;
+its Repo is `window.__repo` (the page's `window.repo` is repo 2). its wasm
+(automerge, subduction, keyhive: ~7MB) is three files beside it in `tool/`,
+fetched from `./`. every handoff it hears is logged to the console, with what
+it decided and what it answered.
+
 ```sh
 deno task build     # -> tool/ and dist/
 pushwork tool       # -> a doc you can install

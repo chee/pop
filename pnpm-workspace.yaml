@@ -1,0 +1,6 @@
+allowBuilds:
+  cbor-extract: true
+  esbuild: true
+minimumReleaseAgeExclude:
+  - '@automerge/automerge-repo-keyhive@0.9.1-keyhive.1'
+  - '@keyhive/keyhive@0.11.0'

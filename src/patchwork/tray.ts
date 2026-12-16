@@ -17,6 +17,7 @@ import html from "solid-js/html";
 import {
   type CatalogState,
   type PackageState,
+  type Repo3State,
   state,
   subscribe,
   sync,
@@ -146,6 +147,21 @@ const CSS = `
   font-size: 0.72rem;
   text-align: center;
 }
+.pop-catalogs-popover .tag {
+  margin-left: 0.3rem;
+  padding: 0 0.25rem;
+  border: 1px solid var(--pop-border);
+  border-radius: var(--studio-radius-xs, 2px);
+  font: 500 0.6rem/1.3 var(--pop-family-code);
+  opacity: 0.8;
+}
+.pop-catalogs-popover .repo3 {
+  padding: var(--studio-space-2xs, 0.25rem) var(--studio-space-xs, 0.375rem);
+  border-bottom: 1px solid var(--pop-border);
+  font-size: 0.68rem;
+  opacity: 0.8;
+}
+.pop-catalogs-popover .repo3[data-error] { color: var(--pop-danger); opacity: 1; }
 .pop-catalogs-popover .footer {
   padding: var(--studio-space-2xs, 0.25rem) var(--studio-space-xs, 0.375rem);
   border-top: 1px solid var(--pop-border);
@@ -162,6 +178,14 @@ function catalogNote(catalog: CatalogState): string {
   if (catalog.error) return catalog.error;
   if (catalog.scopes === undefined) return "…";
   return `${catalog.scopes} scopes`;
+}
+
+export function repo3Note(node: Repo3State): string {
+  if (node.status === "failed") return `repo 3 failed: ${node.error}`;
+  if (node.status === "starting") return "repo 3 starting…";
+  const who = node.identity === "you" ? "as you" : "as the tray";
+  const lines = [`repo 3 ${who}, ${node.network ?? "offline"}`, ...node.warnings];
+  return lines.join(" · ");
 }
 
 function packageNote(pkg: PackageState): string {
@@ -213,7 +237,10 @@ export default function CatalogsTray(element: HTMLElement): () => void {
 
     const packageRow = (pkg: PackageState) => html`
       <div class="package">
-        <span class="name" title=${pkg.url}>${pkg.name ?? short(pkg.url)}</span>
+        <span class="name" title=${pkg.url}>
+          ${pkg.name ?? short(pkg.url)}
+          ${pkg.repo3 ? html`<span class="tag">repo 3</span>` : ""}
+        </span>
         <span class="note" data-error=${pkg.error ? "" : undefined}>
           ${packageNote(pkg)}
         </span>
@@ -238,6 +265,16 @@ export default function CatalogsTray(element: HTMLElement): () => void {
             <span class="title">catalogs</span>
             <button class="rescan" onClick=${() => void sync()}>rescan</button>
           </div>
+
+          <${Show} when=${() => snapshot().repo3}>
+            <div
+              class="repo3"
+              data-error=${() =>
+                snapshot().repo3?.status === "failed" ? "" : undefined}
+            >
+              ${() => repo3Note(snapshot().repo3!)}
+            </div>
+          <//>
 
           <${For} each=${() => groups()}>
             ${(group: { catalog: CatalogState; packages: PackageState[] }) => html`
