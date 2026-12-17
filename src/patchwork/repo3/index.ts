@@ -11,10 +11,10 @@ import { type Node, startNode } from "./node.ts";
 import { readPackage, type Repo3Package } from "./packages.ts";
 import { resolvePath } from "./resolve.ts";
 import { find, findAt } from "./find.ts";
-import { createDoc, type Created, datatypeModule, datatypeOf, moduleUrl } from "./create.ts";
+import { createDoc, type Created, type DatatypeInfo, datatypesIn, loadDatatype } from "./create.ts";
 import { repo3Imports } from "./shared.ts";
 
-export type { Created, Node, Repo3Package };
+export type { Created, DatatypeInfo, Node, Repo3Package };
 
 export const log = (...args: unknown[]) => console.log(...args);
 
@@ -48,16 +48,21 @@ export const answerer = createAnswerer(async () => (await node()).repo, {
 });
 
 /**
- * A new, private repo 3 document of `pkg`'s datatype `id`. Its code is
- * imported from the package's pinned path, which the service worker hands to
- * this tray, as the package database would import it.
+ * A package's code, imported from its pinned path, which the service worker
+ * hands to this tray: the same url the package database imports, so the same
+ * module.
  */
+const importModule = (url: string): Promise<unknown> => import(url);
+
+/** The datatypes `pkg` brings, for "create new". */
+export function datatypes(pkg: Repo3Package): Promise<DatatypeInfo[]> {
+  return datatypesIn(pkg, importModule);
+}
+
+/** A new, private repo 3 document of `pkg`'s datatype `id`. */
 export async function createFromDatatype(pkg: Repo3Package, id: string): Promise<Created> {
-  const plugin = datatypeOf(pkg, id);
-  if (!plugin) throw new Error(`${pkg.packageJson.name ?? pkg.key} has no datatype ${id}`);
-  const url = moduleUrl(pkg, plugin);
-  log(`pop: repo 3 creating a ${id}: importing its datatype from ${url}`);
-  const module = datatypeModule(await import(url), id);
+  log(`pop: repo 3 creating a ${id} from ${pkg.packageJson.name ?? pkg.key}`);
+  const module = await loadDatatype(pkg, id, importModule);
   const { repo } = await node();
   const created = await createDoc(repo, { type: id, module, packageUrl: pkg.key }, log);
   log(`pop: repo 3 created ${created.name} (${id}) at ${created.url}`);

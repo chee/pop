@@ -117,7 +117,9 @@ const CSS = `
   position-area: inline-end span-block-end;
   position-try-fallbacks: flip-inline;
   margin: 0 0 0 0.375rem;
-  width: 20rem;
+  width: max-content;
+  min-width: 14rem;
+  max-width: 22rem;
   transform-origin: top left;
 }
 
@@ -147,8 +149,8 @@ const CSS = `
   outline-offset: -2px;
 }
 .pop-menu .meta {
-  flex: none;
-  max-width: 50%;
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -192,7 +194,8 @@ const CSS = `
   opacity: 0.8;
 }
 
-.pop-menu .loose { margin-top: 0.5rem; }
+.pop-menu .group + .loose { margin-top: 0.5rem; }
+.pop-menu .loose summary .meta { margin-left: auto; }
 .pop-menu .loose summary {
   display: flex;
   align-items: center;
@@ -358,7 +361,7 @@ export default function CatalogsTray(element: HTMLElement): () => void {
           >
             <span>catalogs</span>
             <span class="meta">
-              ${() => (failed() ? `${failed()} failed · ` : "")}${() => groups().length} →
+              ${() => (failed() ? `${failed()} failed · ` : "")}${() => snapshot().packages.length} →
             </span>
           </button>
 

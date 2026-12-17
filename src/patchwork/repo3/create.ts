@@ -58,6 +58,73 @@ export function moduleUrl(pkg: Repo3Package, plugin: PluginRecord): string {
   return new URL(path, pkg.base).href;
 }
 
+/** A plugin as an entry module exports it: live, with its code behind `load`. */
+export type LivePlugin = {
+  type: string;
+  id: string;
+  name?: string;
+  icon?: string;
+  load?(): unknown;
+  import?: string;
+};
+
+/** What "create new" shows of a datatype. */
+export type DatatypeInfo = { id: string; name: string; icon?: string };
+
+type Import = (url: string) => Promise<unknown>;
+
+/** The plugins an entry module exports: `plugins`, or its default's. */
+export function pluginsOf(mod: unknown): LivePlugin[] {
+  const m = mod as { plugins?: unknown; default?: { plugins?: unknown } | unknown[] } | undefined;
+  const list = m?.plugins ??
+    (Array.isArray(m?.default) ? m.default : (m?.default as { plugins?: unknown } | undefined)?.plugins);
+  return Array.isArray(list)
+    ? list.filter((p): p is LivePlugin => typeof p?.type === "string" && typeof p?.id === "string")
+    : [];
+}
+
+/** The package's entry module: its `.` export, or `main`. */
+export function entryUrl(pkg: Repo3Package): string {
+  return new URL(exportPath(pkg.packageJson, "."), pkg.base).href;
+}
+
+/**
+ * The datatypes `pkg` brings: those its package.json lists under
+ * `patchwork.plugins`, or, for a package with no such list, those its entry
+ * module exports (an index.js package, as the page's ModuleWatcher reads one).
+ */
+export async function datatypesIn(pkg: Repo3Package, importModule: Import): Promise<DatatypeInfo[]> {
+  const info = (p: { id: string; name?: unknown; icon?: unknown }): DatatypeInfo => ({
+    id: p.id,
+    name: typeof p.name === "string" ? p.name : p.id,
+    ...(typeof p.icon === "string" ? { icon: p.icon } : {}),
+  });
+  if (pkg.plugins.length) {
+    return pkg.plugins.filter((p) => p.type === DATATYPE).map(info);
+  }
+  const plugins = pluginsOf(await importModule(entryUrl(pkg)));
+  return plugins.filter((p) => p.type === DATATYPE).map(info);
+}
+
+/** The code of `pkg`'s datatype `id`, from wherever `pkg` keeps its plugins. */
+export async function loadDatatype(
+  pkg: Repo3Package,
+  id: string,
+  importModule: Import,
+): Promise<DatatypeModule> {
+  const record = datatypeOf(pkg, id);
+  if (record) return datatypeModule(await importModule(moduleUrl(pkg, record)), id);
+  const live = pluginsOf(await importModule(entryUrl(pkg)))
+    .find((p) => p.type === DATATYPE && p.id === id);
+  if (!live) throw new Error(`${pkg.packageJson.name ?? pkg.key} has no datatype ${id}`);
+  const loaded = typeof live.load === "function"
+    ? await live.load()
+    : typeof live.import === "string"
+    ? await importModule(new URL(live.import, entryUrl(pkg)).href)
+    : undefined;
+  return datatypeModule(loaded, id);
+}
+
 export type Created = { url: AutomergeUrl; name: string; type: string };
 
 /**

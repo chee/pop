@@ -23,8 +23,11 @@ import { patchOverlayRepo } from "../src/patchwork/repo3/overlay.ts";
 import {
   createDoc,
   datatypeModule,
+  datatypesIn,
   exportPath,
+  loadDatatype,
   moduleUrl,
+  pluginsOf,
 } from "../src/patchwork/repo3/create.ts";
 import { fromHex, watchServerPeers } from "../src/patchwork/repo3/node.ts";
 
@@ -672,4 +675,68 @@ test("the server's peer id is heard from each dial, before and after it connects
   assert.deepEqual(heard, ["0xaa", "bb"]);
   assert.deepEqual([...fromHex("0x0aff")], [10, 255]);
   assert.throws(() => fromHex("xyz"), /not hex/);
+});
+
+/** A package as readPackage gives one, served from `base`. */
+const pkgAt = (packageJson: Record<string, unknown>, plugins: Array<Record<string, unknown>> = []) => ({
+  key: "automerge:pkg",
+  importUrl: "automerge:pkg#h",
+  version: "h",
+  base: "https://site.test/automerge%3Apkg%23h/",
+  packageJson,
+  plugins: plugins as never,
+});
+
+test("an index.js package's datatypes come from the plugins its entry exports", async () => {
+  // knitfold's shape: no patchwork.plugins, main is an entry exporting `plugins`
+  const init = (doc: { rows?: number }) => void (doc.rows = 3);
+  const imported: string[] = [];
+  const entry = {
+    plugins: [
+      { type: "patchwork:datatype", id: "knitfold", name: "Knitfold Scarf", icon: "Shirt",
+        load: () => Promise.resolve({ init }) },
+      { type: "patchwork:tool", id: "knitfold", name: "Knitfold" },
+    ],
+  };
+  const importModule = (url: string) => {
+    imported.push(url);
+    return Promise.resolve(entry);
+  };
+  const pkg = pkgAt({ name: "knitfold", main: "./dist/index.js" });
+
+  assert.deepEqual(await datatypesIn(pkg, importModule), [
+    { id: "knitfold", name: "Knitfold Scarf", icon: "Shirt" },
+  ]);
+  assert.deepEqual(imported, ["https://site.test/automerge%3Apkg%23h/dist/index.js"]);
+
+  const module = await loadDatatype(pkg, "knitfold", importModule);
+  assert.equal(module.init, init);
+  await assert.rejects(loadDatatype(pkg, "nope", importModule), /knitfold has no datatype nope/);
+});
+
+test("a manifest package's datatypes come from its package.json, without importing", async () => {
+  const pkg = pkgAt(
+    { name: "manifested", exports: { "./datatype": "./dt.js" } },
+    [
+      { type: "patchwork:datatype", id: "thing", name: "Thing", export: "./datatype" },
+      { type: "patchwork:tool", id: "thing" },
+    ],
+  );
+  const imported: string[] = [];
+  const importModule = (url: string) => {
+    imported.push(url);
+    return Promise.resolve({ default: { init() {} } });
+  };
+  assert.deepEqual(await datatypesIn(pkg, importModule), [{ id: "thing", name: "Thing" }]);
+  assert.deepEqual(imported, [], "listing needs no import");
+  await loadDatatype(pkg, "thing", importModule);
+  assert.deepEqual(imported, ["https://site.test/automerge%3Apkg%23h/dt.js"]);
+});
+
+test("an entry's plugins are its plugins export, or its default's", () => {
+  const p = { type: "patchwork:datatype", id: "x" };
+  assert.deepEqual(pluginsOf({ plugins: [p] }), [p]);
+  assert.deepEqual(pluginsOf({ default: { plugins: [p] } }), [p]);
+  assert.deepEqual(pluginsOf({ default: [p, { nonsense: true }] }), [p]);
+  assert.deepEqual(pluginsOf({}), []);
 });

@@ -27,7 +27,7 @@
 
 import { isLongAutomergeUrl } from "./repo3/ids.ts";
 import { type Follower, follow } from "./repo3/follow.ts";
-import type { Created, Repo3Package } from "./repo3/index.ts";
+import type { Created, DatatypeInfo, Repo3Package } from "./repo3/index.ts";
 import { type OverlayRepoClass, patchOverlayRepo } from "./repo3/overlay.ts";
 import { type Answerer, isLongRequest, serveHandoffs } from "./repo3/serve.ts";
 import { scopesWithRepo3, withRepo3 } from "./repo3/shared.ts";
@@ -117,6 +117,8 @@ let repo3: Repo3State | undefined;
 const repo3Follows = new Map<string, Follower>();
 /** Each repo 3 package as last installed, by its url. */
 const repo3Packages = new Map<string, Repo3Package>();
+/** The datatypes each brings, from its manifest or its entry module. */
+const repo3Datatypes = new Map<string, DatatypeInfo[]>();
 
 const loadRepo3 = () => import("./repo3/index.ts");
 
@@ -182,18 +184,10 @@ export function state(): State {
 
 function datatypes(): DatatypeChoice[] {
   const choices: DatatypeChoice[] = [];
-  for (const [packageUrl, pkg] of repo3Packages) {
-    const packageName = typeof pkg.packageJson.name === "string" ? pkg.packageJson.name : packageUrl;
-    for (const plugin of pkg.plugins) {
-      if (plugin.type !== "patchwork:datatype") continue;
-      choices.push({
-        packageUrl,
-        packageName,
-        id: plugin.id,
-        name: typeof plugin.name === "string" ? plugin.name : plugin.id,
-        ...(typeof plugin.icon === "string" ? { icon: plugin.icon } : {}),
-      });
-    }
+  for (const [packageUrl, list] of repo3Datatypes) {
+    const pkg = repo3Packages.get(packageUrl);
+    const packageName = typeof pkg?.packageJson.name === "string" ? pkg.packageJson.name : packageUrl;
+    for (const datatype of list) choices.push({ packageUrl, packageName, ...datatype });
   }
   return choices;
 }
@@ -333,6 +327,19 @@ async function installRepo3Package(entry: PackageState): Promise<void> {
 async function applyRepo3Package(entry: PackageState, pkg: Repo3Package): Promise<void> {
   entry.version = pkg.version;
   repo3Packages.set(entry.url, pkg);
+  // a package with no plugin list in its package.json keeps them in its entry
+  // module, which this imports to find its datatypes; that failing mustn't
+  // stop the install
+  try {
+    const found = await (await repo3Node()).datatypes(pkg);
+    repo3Datatypes.set(entry.url, found);
+    if (found.length) {
+      console.log(`pop: ${pkg.packageJson.name ?? entry.url} brings datatypes ${found.map((d) => d.id).join(", ")}`);
+    }
+  } catch (error) {
+    repo3Datatypes.delete(entry.url);
+    console.error(`pop: couldn't find ${pkg.packageJson.name ?? entry.url}'s datatypes`, error);
+  }
   if (typeof pkg.packageJson.name === "string") entry.name = pkg.packageJson.name;
 
   const catalog = pkg.packageJson.patchwork?.catalog;
@@ -433,7 +440,8 @@ export async function createDocument(packageUrl: string, id: string): Promise<Cr
   return created;
 }
 
-async function linkInRootFolder({ url, name, type }: Created): Promise<void> {
+/** Put a link to `created` at the top of the account's root folder, as the sidebar's "new" does. */
+export async function linkInRootFolder({ url, name, type }: Created): Promise<void> {
   const page = patchwork();
   const rootFolderUrl = page?.account?.doc?.()?.rootFolderUrl;
   if (!page?.repo || !rootFolderUrl) {
