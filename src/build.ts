@@ -59,6 +59,7 @@ const BUNDLED = [
   "debug",
   "ms",
   "eventemitter3",
+  "es-module-lexer",
 ];
 
 /**

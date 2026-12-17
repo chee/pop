@@ -34,6 +34,7 @@ import {
   type HandoffRequestMessage,
 } from "./serve.ts";
 import { find } from "./find.ts";
+import { absolute, type Imports, rewriteImports, scopeFor } from "./rewrite.ts";
 
 const RESOLVE_TIMEOUT_MS = 30_000;
 
@@ -70,12 +71,114 @@ function waitForHeads(
   });
 }
 
+const isJavaScript = (type: string, path: string[]) =>
+  /\b(java|ecma)script\b/.test(type) || /\.m?js$/.test(path[path.length - 1] ?? "");
+
+function isMap(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export type RewriteOptions = {
+  /** The tray's repo 3 stack's names and where they are (shared.ts). */
+  repo3: () => Imports;
+  /** What relative addresses in an import map are relative to: the page. */
+  base: string;
+};
+
 export function createAnswerer(
   getRepo: () => Promise<Repo>,
-  options: { timeoutMs?: number; log?: (...args: unknown[]) => void } = {},
+  options: {
+    timeoutMs?: number;
+    log?: (...args: unknown[]) => void;
+    /** Rewrite bare imports in JavaScript files (rewrite.ts). Off if unset. */
+    rewrite?: RewriteOptions;
+  } = {},
 ): Answerer {
   const timeoutMs = options.timeoutMs ?? RESOLVE_TIMEOUT_MS;
   const log = options.log ?? (() => {});
+
+  /**
+   * A package version's imports.json and scopes.json, read once: pinned to
+   * its heads, a version's never change.
+   */
+  const maps = new Map<string, Promise<{ imports?: unknown; scopes?: unknown }>>();
+  const mapsOf = (
+    repo: Repo,
+    root: string,
+    view: DocHandle<unknown>,
+    signal: AbortSignal,
+  ) => {
+    let found = maps.get(root);
+    if (!found) {
+      const json = async (parts: string[]) => {
+        const resolved = await resolvePath(repo, view, parts, signal);
+        if (!resolved) return undefined;
+        try {
+          return JSON.parse(
+            typeof resolved.content === "string"
+              ? resolved.content
+              : new TextDecoder().decode(resolved.content),
+          );
+        } catch {
+          return undefined;
+        }
+      };
+      found = (async () => {
+        const pkg = await json(["package.json"]);
+        const declared = pkg?.exports?.["./imports.json"];
+        const at = typeof declared === "string" ? declared : "imports.json";
+        return {
+          imports: await json(at.replace(/^\.\//, "").split("/")),
+          scopes: await json(["scopes.json"]),
+        };
+      })();
+      found.catch(() => maps.delete(root));
+      maps.set(root, found);
+    }
+    return found;
+  };
+
+  /** The file's bare imports resolved, as the scopes the tray injects would. */
+  const rewrite = async (
+    id: string,
+    repo: Repo,
+    root: string,
+    view: DocHandle<unknown>,
+    path: string[],
+    source: string,
+    signal: AbortSignal,
+  ): Promise<string | undefined> => {
+    const settings = options.rewrite;
+    if (!settings) return undefined;
+    const { imports, scopes } = await mapsOf(repo, root, view, signal);
+    // the most specific scope wins, and the tray's repo 3 over everything
+    const map = {
+      ...absolute(
+        {
+          ...(isMap(imports) ? imports : {}),
+          ...(isMap(scopes) ? scopeFor(scopes, path.join("/")) : {}),
+        },
+        settings.base,
+      ),
+      ...settings.repo3(),
+    };
+    let result;
+    try {
+      result = rewriteImports(source, map);
+    } catch (error) {
+      log(`pop: handoff ${id} couldn't lex /${path.join("/")}, serving it as it is: ${error}`);
+      return undefined;
+    }
+    if (result.unmapped.length) {
+      log(`pop: handoff ${id} nothing maps ${result.unmapped.join(", ")}, left for the import map`);
+    }
+    if (!result.rewritten.length) return undefined;
+    log(
+      `pop: handoff ${id} rewrote ${result.rewritten.length} imports in /${path.join("/")}:`,
+      Object.fromEntries(result.rewritten),
+    );
+    return result.code;
+  };
 
   const resolve = async (
     id: string,
@@ -123,17 +226,35 @@ export function createAnswerer(
       throw new Abort(`heads not found for ${root} within ${timeoutMs}ms`);
     }
     log(`pop: handoff ${id} has the heads, walking /${path.join("/")}`);
-    const resolved = await resolvePath(
-      repo,
-      base.view(heads),
-      path.map(decodeURIComponent),
-      signal,
-    );
+    const view = base.view(heads);
+    const decoded = path.map(decodeURIComponent);
+    const resolved = await resolvePath(repo, view, decoded, signal);
     if (!resolved) {
       log(`pop: handoff ${id} nothing at /${path.join("/")}`);
       return text(id, 404, `nothing at ${path.join("/")} in ${root}`);
     }
     log(`pop: handoff ${id} found ${resolved.type}${resolved.pinned ? ", pinned" : ""}`);
+
+    // Rewritten, it holds URLs into this version of the tray, so it mustn't
+    // outlive it in the service worker's cache.
+    if (options.rewrite && isJavaScript(resolved.type, decoded)) {
+      const source = typeof resolved.content === "string"
+        ? resolved.content
+        : new TextDecoder().decode(resolved.content);
+      const code = await rewrite(id, repo, root, view, decoded, source, signal);
+      if (code !== undefined) {
+        return {
+          id,
+          type: "response",
+          response: {
+            status: 200,
+            body: code,
+            headers: { "content-type": resolved.type, "cache-control": "no-store" },
+          },
+        };
+      }
+    }
+
     return {
       id,
       type: "response",

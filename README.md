@@ -151,6 +151,11 @@ through the tray's own repo 3 node (`src/patchwork/repo3/`), connected to
   package's paths (and to the whole of a long-id catalog), and they win over
   the package's own imports.json, so a tool's `Repo` is `window.__repo`'s.
   their init functions wait for the tray's wasm and start nothing
+- the JavaScript files the tray serves for a long-id package have their bare
+  imports rewritten to the URLs that scope would give them (es-module-lexer),
+  so they resolve where an import map can't: in workers, or when the map
+  came too late. a rewritten file points into this version of the tray, so
+  it's `no-store`; a file with nothing to rewrite is cached as before
 
 the repo 3 stack is a chunk of its own (~700kB), started when the tray loads;
 its Repo is `window.__repo` (the page's `window.repo` is repo 2). its wasm

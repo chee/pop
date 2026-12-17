@@ -11,6 +11,7 @@ import { type Node, startNode } from "./node.ts";
 import { readPackage, type Repo3Package } from "./packages.ts";
 import { resolvePath } from "./resolve.ts";
 import { find } from "./find.ts";
+import { repo3Imports } from "./shared.ts";
 
 export type { Node, Repo3Package };
 
@@ -36,7 +37,10 @@ export function node(): Promise<Node> {
   return started;
 }
 
-export const answerer = createAnswerer(async () => (await node()).repo, { log });
+export const answerer = createAnswerer(async () => (await node()).repo, {
+  log,
+  rewrite: { repo3: () => repo3Imports(), base: document.baseURI },
+});
 
 export async function read(url: string): Promise<Repo3Package> {
   const { repo } = await node();

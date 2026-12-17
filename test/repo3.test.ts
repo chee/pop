@@ -339,3 +339,129 @@ test("find asks again while the server says unavailable, and only then", async (
   await assert.rejects(find(neverRepo, url, AbortSignal.timeout(600)), /is unavailable/);
   assert.ok(Date.now() - started < 1500);
 });
+
+test("bare imports are rewritten as an import map would resolve them", async () => {
+  const { rewriteImports } = await import("../src/patchwork/repo3/rewrite.ts");
+  const source = [
+    `import { Repo } from "@automerge/automerge-repo";`,
+    `export * from '@automerge/automerge';`,
+    `import fp from "lodash/fp";`,
+    `import local from "./local.js";`,
+    `import abs from "https://esm.example/x.js";`,
+    `import nope from "nope";`,
+    `const lazy = await import("ms");`,
+    `const computed = await import("m" + "s");`,
+    `const meta = import.meta.url;`,
+  ].join("\n");
+  const { code, rewritten, unmapped } = rewriteImports(source, {
+    "@automerge/automerge-repo": "https://tray.test/shared-automerge-repo.js",
+    "@automerge/automerge": "https://tray.test/it's-automerge.js",
+    "lodash/": "https://cat.test/lodash@4/",
+    ms: "https://cat.test/ms.js",
+  });
+  assert.equal(
+    code,
+    [
+      `import { Repo } from "https://tray.test/shared-automerge-repo.js";`,
+      `export * from "https://tray.test/it's-automerge.js";`,
+      `import fp from "https://cat.test/lodash@4/fp";`,
+      `import local from "./local.js";`,
+      `import abs from "https://esm.example/x.js";`,
+      `import nope from "nope";`,
+      `const lazy = await import("https://cat.test/ms.js");`,
+      `const computed = await import("m" + "s");`,
+      `const meta = import.meta.url;`,
+    ].join("\n"),
+  );
+  assert.equal(rewritten.length, 4);
+  assert.deepEqual(unmapped, ["nope"]);
+});
+
+test("a catalog scope covers its paths whether the doc is pinned or not", async () => {
+  const { scopeFor } = await import("../src/patchwork/repo3/rewrite.ts");
+  const scopes = {
+    "/automerge%3Acat/": { a: "/wide.js" },
+    "/automerge%3Acat/debug@4/": { ms: "/ms.js" },
+    "/automerge%3Acat/debug@4/src/": { ms: "/ms-src.js" },
+  };
+  assert.deepEqual(scopeFor(scopes, "debug@4/src/browser.js"), { ms: "/ms-src.js" });
+  assert.deepEqual(scopeFor(scopes, "debug@4/index.js"), { ms: "/ms.js" });
+  assert.deepEqual(scopeFor(scopes, "other/index.js"), { a: "/wide.js" });
+});
+
+test("the tray hands over a tool's JavaScript with its bare imports resolved", async () => {
+  const app = [
+    `import { Repo } from "@automerge/automerge-repo";`,
+    `import ms from "ms";`,
+    `import debug from "debug";`,
+    `export { Repo, ms, debug };`,
+  ].join("\n");
+  const docs = [];
+  for (const [name, content] of Object.entries({
+    "package.json": file(
+      JSON.stringify({ name: "rewritten", exports: { "./imports.json": "./imports.json" } }),
+      "application/json",
+    ),
+    "imports.json": file(JSON.stringify({ ms: "/catalog/ms@2/index.js" }), "application/json"),
+    "scopes.json": file(
+      JSON.stringify({ "/automerge%3Aself/vendor/": { debug: "./debug.js" } }),
+      "application/json",
+    ),
+    "app.js": file(app, "text/javascript"),
+    "plain.js": file(`import "./app.js";`, "text/javascript"),
+  })) {
+    // linked at their heads, so an untouched file is pinned all the way down
+    const handle = await repo.create(content);
+    docs.push({ name, type: "file", url: `${handle.url}#${handle.heads().join("|")}` });
+  }
+  const vendor = await repo.create({
+    docs: [{ name: "lib.js", type: "file", url: (await repo.create(file(app, "text/javascript"))).url }],
+  });
+  docs.push({ name: "vendor", type: "folder", url: vendor.url });
+  const pkg = await repo.create({ docs });
+  const pinned = `${pkg.url}#${pkg.heads().join("|")}`;
+
+  const logged: string[] = [];
+  const answerer = createAnswerer(async () => repo, {
+    log: (line) => void logged.push(String(line)),
+    rewrite: {
+      repo3: () => ({ "@automerge/automerge-repo": "https://tray.test/shared-automerge-repo.js" }),
+      base: "https://patchwork.test/",
+    },
+  });
+  const body = async (path: string) => {
+    const reply = await answerer.answer(request(`${pinned}/${path}`));
+    assert.equal(reply.type, "response");
+    if (reply.type !== "response") throw new Error("no response");
+    return reply.response;
+  };
+
+  const rewritten = await body("app.js");
+  assert.equal(rewritten.status, 200);
+  assert.equal(rewritten.headers?.["cache-control"], "no-store");
+  assert.match(String(rewritten.body), /from "https:\/\/tray\.test\/shared-automerge-repo\.js"/);
+  assert.match(String(rewritten.body), /from "https:\/\/patchwork\.test\/catalog\/ms@2\/index\.js"/);
+  // only the vendor/ scope maps debug
+  assert.match(String(rewritten.body), /from "debug"/);
+  assert.ok(logged.some((line) => line.includes("rewrote 2 imports in /app.js")));
+  assert.ok(logged.some((line) => line.includes("nothing maps debug")));
+
+  const scoped = await body("vendor/lib.js");
+  assert.match(String(scoped.body), /from "https:\/\/patchwork\.test\/debug\.js"/);
+
+  // with rewriting off, as it was; and what isn't rewritten is answered just
+  // the same with it on: nothing bare, or not JavaScript
+  const unrewritten = createAnswerer(async () => repo);
+  const as = async (path: string) => {
+    const reply = await unrewritten.answer(request(`${pinned}/${path}`));
+    if (reply.type !== "response") throw new Error("no response");
+    return reply.response;
+  };
+  assert.equal((await as("app.js")).body, app);
+  for (const path of ["plain.js", "imports.json"]) {
+    assert.deepEqual(await body(path), await as(path), path);
+  }
+  // which, pinned, may be kept for good; app.js, rewritten, may not
+  assert.match(String((await as("plain.js")).headers?.["cache-control"]), /immutable/);
+  assert.match(String((await as("app.js")).headers?.["cache-control"]), /immutable/);
+});
