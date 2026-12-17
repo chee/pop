@@ -31,6 +31,7 @@ import type { Created, DatatypeInfo, Repo3Package } from "./repo3/index.ts";
 import { type OverlayRepoClass, patchOverlayRepo } from "./repo3/overlay.ts";
 import { type Answerer, isLongRequest, serveHandoffs } from "./repo3/serve.ts";
 import { scopesWithRepo3, withRepo3 } from "./repo3/shared.ts";
+import { onSyncServer, syncServer } from "./servers.ts";
 
 export type PackageState = {
   url: string;
@@ -75,6 +76,8 @@ export type State = {
   repo3?: Repo3State;
   /** What "create new" offers: the repo 3 packages' datatypes. */
   datatypes: DatatypeChoice[];
+  /** The sync server repo 3 talks to, or will once it starts. */
+  server: string;
 };
 
 type SettingsDoc = { modules?: string[] };
@@ -160,6 +163,8 @@ function changed(): void {
   for (const listener of listeners) listener();
 }
 
+onSyncServer(() => changed());
+
 export function subscribe(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
@@ -179,6 +184,7 @@ export function state(): State {
     datatypes: datatypes().sort((a, b) =>
       by(a.name, b.name) || by(a.packageName, b.packageName)
     ),
+    server: syncServer(),
   };
 }
 

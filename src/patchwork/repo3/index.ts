@@ -13,6 +13,7 @@ import { resolvePath } from "./resolve.ts";
 import { find, findAt } from "./find.ts";
 import { createDoc, type Created, type DatatypeInfo, datatypesIn, loadDatatype } from "./create.ts";
 import { repo3Imports } from "./shared.ts";
+import { onSyncServer, syncServer } from "../servers.ts";
 
 export type { Created, DatatypeInfo, Node, Repo3Package };
 
@@ -28,7 +29,14 @@ let started: Promise<Node> | undefined;
  * and `window.hive` are automerge-repo 2's.
  */
 export function node(): Promise<Node> {
-  started ??= startNode({ log }).then((node) => {
+  started ??= startNode({ log, server: syncServer() }).then((node) => {
+    // picked in the tray while it ran, or while it started
+    const follow = (url: string) => {
+      log("pop: repo 3 switching to", url);
+      void node.network.switchTo(url);
+    };
+    if (node.network.url !== syncServer()) follow(syncServer());
+    onSyncServer(follow);
     const hive = node.backend.keyhive();
     Object.assign(globalThis, { __repo: node.repo, __hive: hive });
     log("pop: repo 3 is window.__repo", node.repo);

@@ -1,6 +1,8 @@
 /**
  * The tray's automerge-repo 3 node: a Repo on a KeyhiveBackend (which wraps a
- * SubductionBackend) talking to the staging sync server.
+ * SubductionBackend) talking to the sync server the tray picked (servers.ts),
+ * over a socket that can be pointed at another one while it runs
+ * (switchable.ts).
  *
  * It signs as the user: on a keyhive site the page's `window.hive` holds the
  * user's Ed25519 keypair, extractable, and its private scalar is the 32-byte
@@ -33,13 +35,14 @@ import type {
   NetworkAdapterHost,
   StorageAdapter,
 } from "@automerge/automerge-repo-subduction";
-import { WebSocketNetworkAdapter } from "@automerge/automerge-repo-subduction-network-websocket";
 import { IndexedDBStorageAdapter } from "@automerge/automerge-repo-subduction-storage-indexeddb";
 import { ready as initWasm, type WasmSources } from "./wasm.ts";
+import { SwitchableNetwork } from "./switchable.ts";
+import { DEFAULT_SERVER } from "../servers.ts";
 
 export type { WasmSources };
 
-export const SYNC_SERVER = "wss://staging.subduction.sync.inkandswitch.com";
+export const SYNC_SERVER = DEFAULT_SERVER;
 
 /**
  * Readable by whoever holds it: pushwork's `APPS.patchwork.key`, so a repo
@@ -55,7 +58,7 @@ export type Identity = "you" | "tray";
 export type Node = {
   repo: Repo;
   backend: KeyhiveBackend;
-  network: WebSocketNetworkAdapter;
+  network: SwitchableNetwork;
   identity: Identity;
   /** Why it isn't reading as the user, or why a public key didn't import. */
   warnings: string[];
@@ -202,7 +205,7 @@ export async function startNode(options: {
   const database = "secret" in key
     ? `pop-repo3-${hex(key.public.subarray(0, 8))}`
     : "pop-repo3-tray";
-  const network = new WebSocketNetworkAdapter(options.server ?? SYNC_SERVER);
+  const network = new SwitchableNetwork(options.server ?? SYNC_SERVER);
   // the server's key comes from the dial, maybe before the backend is back
   let loaded: KeyhiveBackend | undefined;
   const relays = new Set<string>();

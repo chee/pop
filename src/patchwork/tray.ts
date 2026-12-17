@@ -24,6 +24,7 @@ import {
   sync,
   watch,
 } from "./catalogs.ts";
+import { normalise, SERVERS, serverName, setSyncServer } from "./servers.ts";
 
 const CSS = `
 @layer package {
@@ -228,6 +229,30 @@ const CSS = `
   border-top: 1px solid var(--pop-border);
 }
 .pop-menu .foot .row { width: auto; font-weight: 400; opacity: 0.7; }
+
+/* sync server: a filter box over the known servers, or any url typed in */
+.pop-server-popover { padding: 0; width: 18rem; max-width: 22rem; overflow: hidden; }
+.pop-server-popover input {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 0.5rem 0.75rem;
+  border: 0;
+  border-bottom: 1px solid var(--pop-border);
+  background: none;
+  color: inherit;
+  font: 400 0.8125rem/1.35 var(--pop-family);
+  outline: none;
+}
+.pop-server-popover .options { padding: 0.375rem; }
+.pop-server-popover .row[data-highlight] { background: var(--pop-hover); }
+.pop-server-popover .row .name::before {
+  content: "";
+  display: inline-block;
+  width: 1rem;
+}
+.pop-server-popover .row[data-current] .name::before { content: "✓"; }
+.pop-server-popover .row .meta { font-family: var(--pop-family-code); }
 `;
 
 let instances = 0;
@@ -258,6 +283,8 @@ export default function CatalogsTray(element: HTMLElement): () => void {
   const createAnchor = `--pop-create-${instance}`;
   const catalogsId = `pop-catalog-list-${instance}`;
   const catalogsAnchor = `--pop-catalog-list-${instance}`;
+  const serverId = `pop-server-${instance}`;
+  const serverAnchor = `--pop-server-${instance}`;
 
   const dispose = render(() => {
     const [snapshot, setSnapshot] = createSignal(state(), { equals: false });
@@ -314,6 +341,62 @@ export default function CatalogsTray(element: HTMLElement): () => void {
       }
     };
 
+
+    // the sync server picker: known servers that match what's typed, then
+    // what's typed itself if it reads as a url none of them is
+    type ServerOption = { url: string; name: string; custom?: boolean };
+    const [query, setQuery] = createSignal("");
+    const [highlight, setHighlight] = createSignal(0);
+    const [serverError, setServerError] = createSignal<string>();
+    const serverOptions = createMemo<ServerOption[]>(() => {
+      const q = query().trim().toLowerCase();
+      const known: ServerOption[] = SERVERS.filter(
+        (server) => !q || server.name.includes(q) || server.url.toLowerCase().includes(q),
+      ).map((server) => ({ ...server }));
+      const typed = /[.:/]|^localhost/i.test(q) ? normalise(query()) : undefined;
+      if (typed && !known.some((server) => server.url === typed)) {
+        known.push({ url: typed, name: serverName(typed), custom: true });
+      }
+      return known;
+    });
+    const serverStatus = () => {
+      const network = snapshot().repo3?.network;
+      return network ? `${serverName(snapshot().server)} · ${network}` : serverName(snapshot().server);
+    };
+    let serverInput: HTMLInputElement | undefined;
+    const pickServer = (text: string) => {
+      try {
+        setSyncServer(text);
+        setServerError(undefined);
+        (element.querySelector(`#${serverId}`) as HTMLElement | null)?.hidePopover?.();
+      } catch (error) {
+        setServerError(String(error instanceof Error ? error.message : error));
+      }
+    };
+    const serverKey = (event: KeyboardEvent) => {
+      const options = serverOptions();
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setHighlight((i) => Math.min(i + 1, options.length - 1));
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setHighlight((i) => Math.max(i - 1, 0));
+      } else if (event.key === "Enter") {
+        event.preventDefault();
+        const option = options[highlight()];
+        if (option) pickServer(option.url);
+        else if (query().trim()) pickServer(query());
+      }
+    };
+    const serverToggle = (event: Event) => {
+      if ((event as ToggleEvent).newState !== "open") return;
+      setQuery("");
+      setHighlight(0);
+      setServerError(undefined);
+      if (serverInput) serverInput.value = "";
+      queueMicrotask(() => serverInput?.focus());
+    };
+
     const packageRow = (pkg: PackageState) => html`
       <div class="package">
         <span class="name" title=${pkg.url}>
@@ -365,6 +448,16 @@ export default function CatalogsTray(element: HTMLElement): () => void {
             </span>
           </button>
 
+          <button
+            class="row open-server"
+            popovertarget=${serverId}
+            style=${`anchor-name: ${serverAnchor}`}
+            title=${() => snapshot().server}
+          >
+            <span>sync server</span>
+            <span class="meta">${serverStatus} →</span>
+          </button>
+
           <${Show} when=${() => snapshot().repo3?.status === "failed"}>
             <div class="status" data-error="">
               repo 3 didn't start: ${() => snapshot().repo3?.error}
@@ -398,6 +491,51 @@ export default function CatalogsTray(element: HTMLElement): () => void {
                 ${() => createStatus()?.text}
               </div>
             <//>
+          </div>
+
+          <div
+            class="pop-menu pop-sub pop-server-popover"
+            id=${serverId}
+            popover
+            style=${`position-anchor: ${serverAnchor}`}
+            on:toggle=${serverToggle}
+          >
+            <input
+              ref=${(el: HTMLInputElement) => (serverInput = el)}
+              placeholder="filter, or type a url…"
+              spellcheck="false"
+              autocomplete="off"
+              aria-label="sync server"
+              onInput=${(event: InputEvent) => {
+                setQuery((event.currentTarget as HTMLInputElement).value);
+                setHighlight(0);
+                setServerError(undefined);
+              }}
+              onKeyDown=${serverKey}
+            />
+            <div class="options">
+              <${For} each=${serverOptions}>
+                ${(option: ServerOption, index: () => number) => html`
+                  <button
+                    class="row server"
+                    title=${option.url}
+                    data-current=${() => (option.url === snapshot().server ? "" : undefined)}
+                    data-highlight=${() => (index() === highlight() ? "" : undefined)}
+                    onPointerEnter=${() => setHighlight(index())}
+                    onClick=${() => pickServer(option.url)}
+                  >
+                    <span class="name">${option.custom ? `connect to ${option.name}` : option.name}</span>
+                    <span class="meta">${option.custom ? option.url : new URL(option.url).host}</span>
+                  </button>
+                `}
+              <//>
+              <${Show} when=${() => !serverOptions().length}>
+                <div class="status">no server matches; type a url to use one</div>
+              <//>
+              <${Show} when=${serverError}>
+                <div class="status" data-error="">${serverError}</div>
+              <//>
+            </div>
           </div>
 
           <div

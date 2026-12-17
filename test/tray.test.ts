@@ -55,6 +55,13 @@ test("the tray renders what it injected", async () => {
     HTMLElement: window.HTMLElement,
     CustomEvent: window.CustomEvent,
     Event: window.Event,
+    InputEvent: window.InputEvent,
+    KeyboardEvent: window.KeyboardEvent,
+  });
+  // deno's own localStorage persists between runs
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: window.localStorage,
   });
 
   (window as any).patchwork = {
@@ -103,6 +110,28 @@ test("the tray renders what it injected", async () => {
   const menu = element.querySelector(`#${createNew!.getAttribute("popovertarget")}`);
   assert.ok(menu?.hasAttribute("popover"), "which opens a popover of its own");
   assert.match(menu!.textContent ?? "", /no repo 3 package with a datatype/);
+
+  // the sync server: prod until picked, filterable, and any url typed in
+  const serverRow = element.querySelector(".open-server");
+  assert.match(serverRow?.textContent ?? "", /sync server.*prod/s);
+  const picker = element.querySelector(`#${serverRow!.getAttribute("popovertarget")}`)!;
+  const input = picker.querySelector("input")!;
+  const names = () => [...picker.querySelectorAll(".row.server .name")].map((n) => n.textContent);
+  const type = (text: string) => {
+    input.value = text;
+    input.dispatchEvent(new window.InputEvent("input", { bubbles: true }));
+  };
+  assert.deepEqual(names(), ["prod", "staging"]);
+  type("stag");
+  assert.deepEqual(names(), ["staging"], "typing filters");
+  type("localhost:8080");
+  assert.deepEqual(names(), ["connect to localhost:8080"], "a url is offered as itself");
+  input.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  assert.equal(window.localStorage.getItem("pop:sync-server"), "wss://localhost:8080");
+  assert.match(serverRow?.textContent ?? "", /localhost:8080/, "and the row says so");
+  type("");
+  (picker.querySelector(".row.server") as HTMLElement).click();
+  assert.equal(window.localStorage.getItem("pop:sync-server"), null, "back to prod");
 
   const maps = [...window.document.head.querySelectorAll("script[type=importmap]")];
   assert.equal(maps.length, 3, "one for the catalog, one per package");
