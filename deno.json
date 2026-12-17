@@ -23,6 +23,7 @@
     "es-module-lexer": "npm:es-module-lexer@^1.7.0",
     "esbuild": "npm:esbuild@^0.25.12",
     "semver": "npm:semver@^7.6.3",
+    "resolve.exports": "npm:resolve.exports@^2.0.3",
     "jsdom": "npm:jsdom@^26.0.0",
     "solid-js": "npm:solid-js@^1.9.9",
     "solid-js/": "npm:/solid-js@^1.9.9/",

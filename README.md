@@ -158,10 +158,41 @@ through the tray's own repo 3 node (`src/patchwork/repo3/`), connected to
   it's `no-store`; a file with nothing to rewrite is cached as before
 
 the repo 3 stack is a chunk of its own (~700kB), started when the tray loads;
-its Repo is `window.__repo` (the page's `window.repo` is repo 2). its wasm
+its Repo is `window.__repo` and its keyhive (a `LocalKeyhive`) is
+`window.__hive` (the page's `window.repo` and `window.hive` are repo 2's). its wasm
 (automerge, subduction, keyhive: ~7MB) is three files beside it in `tool/`,
 fetched from `./`. every handoff it hears is logged to the console, with what
-it decided and what it answered.
+it decided and what it answered. when it starts listening it posts `{type: "online"}`
+on `@patchwork/handoff`, as the page's automerge worker does when it boots, so
+the service worker re-broadcasts any handoff still in flight: a long-id
+request made before pop was listening gets answered instead of timing out.
+
+while the weasel is up, it patches the page's `OverlayRepo.prototype.find`
+(`@inkandswitch/patchwork-providers`, the page's own copy) so a
+`<patchwork-view>` finds a long url in repo 3: the handle it gets is repo 3's
+own (a view at the heads, for a pinned url), so a repo 3 tool gets what it
+expects, and so does its `element.repo.find` of a linked long doc. short urls
+go to the original. no provider remaps a long url (the patch skips the
+`repo:handle-descriptor` round trip), and a repo 2 tool handed one gets the
+repo 3 handle too. unmounting puts the original back.
+
+each long-id package is followed to its new versions the way the page's
+ModuleWatcher follows the ones it can see: a push settles for 250ms, one read
+at a time (changes during it are one more read), a failed read is tried again
+after 1, 2, 5, 10 and 20s, and a watch that can't attach yet keeps trying. a
+new version is added to the package database and announced; a package whose
+plugins are in its entry module is the page's to import, so its ModuleWatcher
+is asked to `recheck` it.
+
+the weasel's menu has **create new →**: every `patchwork:datatype` the repo 3
+packages bring. picking one imports the datatype from the package's pinned
+path (through the service worker, so from pop), makes a document in repo 3
+with its `init` and `@patchwork: { type, suggestedImportUrl }`, puts a
+`{ name, type, url }` link at the top of the account's root folder, and opens
+it. the document is private: keyhive gives it to the key pop signs with,
+which is yours on a page with a keyhive identity and otherwise this browser's
+own. so the sync server can keep it, pop grants the server Relay (as
+alphaville does), learning its key from the dial.
 
 ```sh
 deno task build     # -> tool/ and dist/

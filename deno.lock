@@ -23,6 +23,7 @@
     "npm:ignore@^7.0.5": "7.0.6",
     "npm:jsdom@26": "26.1.0",
     "npm:jsdom@^26.1.0": "26.1.0",
+    "npm:resolve.exports@^2.0.3": "2.0.4",
     "npm:semver@^7.6.3": "7.8.5",
     "npm:solid-js@^1.9.9": "1.9.14",
     "npm:typescript@^5.9.3": "5.9.3"
@@ -923,6 +924,9 @@
     "punycode@2.3.1": {
       "integrity": "sha512-vYt7UD1U9Wg6138shLtLOvdAu+8DsC/ilFtEVHcH+wydcSpNE20AfSOduf6MkRFahL5FY7X1oU7nKVZFtfq8Fg=="
     },
+    "resolve.exports@2.0.4": {
+      "integrity": "sha512-zepuGL0ulf+nt+XaFrlKeaiTJeyPFPLLY62+ncq1/VTHBdt3HsfXOH60priZ6tnXQozdGcDeIF5JVTanvIcYWQ=="
+    },
     "rrweb-cssom@0.8.0": {
       "integrity": "sha512-guoltQEx+9aMf2gDZ0s62EcV8lsXR+0w8915TC3ITdn2YueuNjdAYh/levpU9nFaoChh9RUS5ZdQMrKfVEN9tw=="
     },
@@ -1098,6 +1102,7 @@
       "npm:es-module-lexer@^1.7.0",
       "npm:esbuild@~0.25.12",
       "npm:jsdom@26",
+      "npm:resolve.exports@^2.0.3",
       "npm:semver@^7.6.3",
       "npm:solid-js@^1.9.9"
     ],

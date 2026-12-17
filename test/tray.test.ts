@@ -91,8 +91,18 @@ test("the tray renders what it injected", async () => {
   assert.match(text, /quiet/, "and so is the one with no export");
   assert.match(text, /1 imports/);
   assert.match(text, /1 scopes/);
-  assert.equal(element.querySelector(".count")?.textContent, "1");
+  const trigger = element.querySelector(".trigger");
+  assert.ok(trigger?.querySelector("svg.weasel path"), "the trigger is a weasel");
+  assert.equal(trigger?.textContent?.trim(), "", "and only a weasel");
+  assert.match(trigger?.getAttribute("title") ?? "", /^1 catalog\(s\), \d+ package\(s\)$/);
   assert.ok(!element.querySelector("[data-error]"), "nothing failed");
+
+  // "create new" opens a list of the repo 3 packages' datatypes: none here
+  const createNew = element.querySelector(".create-new");
+  assert.ok(createNew, "there's a create new row");
+  const menu = element.querySelector(`#${createNew!.getAttribute("popovertarget")}`);
+  assert.ok(menu?.hasAttribute("popover"), "which opens a popover of its own");
+  assert.match(menu!.textContent ?? "", /no repo 3 package with a datatype/);
 
   const maps = [...window.document.head.querySelectorAll("script[type=importmap]")];
   assert.equal(maps.length, 3, "one for the catalog, one per package");

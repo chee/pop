@@ -15,9 +15,10 @@
  * archive, so they're imported on every start, and since the server only
  * learns of an import from the groups' ops, those go to every peer.
  *
- * The tray only reads, so it leaves out what alphaville does for writing:
- * granting the sync server Relay, and joining a public doc's keys before
- * editing it.
+ * It writes the documents it creates (create.ts), so it grants the sync
+ * server Relay as alphaville does: keyhive lets a server sync a document only
+ * once it's been granted Relay on it. It doesn't edit public documents, so it
+ * leaves out joining a public doc's keys before editing.
  *
  * Everything here is bundled into the tool rather than taken from the page:
  * the page provides automerge-repo 2. The wasm isn't: it's fetched from beside
@@ -27,7 +28,11 @@
 import { Repo } from "automerge-repo-3/slim";
 import { KeyhiveBackend } from "@automerge/automerge-repo-keyhive";
 import { PublishedKey } from "@keyhive/keyhive/slim";
-import type { StorageAdapter } from "@automerge/automerge-repo-subduction";
+import type {
+  NetworkAdapter,
+  NetworkAdapterHost,
+  StorageAdapter,
+} from "@automerge/automerge-repo-subduction";
 import { WebSocketNetworkAdapter } from "@automerge/automerge-repo-subduction-network-websocket";
 import { IndexedDBStorageAdapter } from "@automerge/automerge-repo-subduction-storage-indexeddb";
 import { ready as initWasm, type WasmSources } from "./wasm.ts";
@@ -64,6 +69,35 @@ function fromBase64(base64: string): Uint8Array {
 function fromBase64Url(base64url: string): Uint8Array {
   const base64 = base64url.replace(/-/g, "+").replace(/_/g, "/");
   return fromBase64(base64 + "=".repeat((4 - (base64.length % 4)) % 4));
+}
+
+/** `0x`-optional hex, as a subduction peer id is written. */
+export function fromHex(text: string): Uint8Array {
+  const digits = text.replace(/^0x/, "");
+  if (!/^([0-9a-f]{2})*$/i.test(digits)) throw new Error(`not hex: ${text}`);
+  return Uint8Array.from(digits.match(/../g) ?? [], (byte) => parseInt(byte, 16));
+}
+
+/**
+ * Call `onPeer` with each peer id `adapter`'s dials authenticate: the sync
+ * server's, for a websocket adapter. Wraps `start`, so it has to come before
+ * the backend starts the adapter (alphaville's SwitchableNetwork).
+ */
+export function watchServerPeers(adapter: NetworkAdapter, onPeer: (peerId: string) => void) {
+  const start = adapter.start.bind(adapter);
+  adapter.start = (host: NetworkAdapterHost) =>
+    start({
+      accept: (transport, audience) => host.accept(transport, audience),
+      dial: (dialer, options) => {
+        const handle = host.dial(dialer, options);
+        const note = ({ peerId }: { peerId?: string }) => {
+          if (peerId) onPeer(peerId);
+        };
+        note(handle.status);
+        handle.subscribe(note);
+        return handle;
+      },
+    });
 }
 
 const hex = (bytes: Uint8Array) =>
@@ -169,11 +203,32 @@ export async function startNode(options: {
     ? `pop-repo3-${hex(key.public.subarray(0, 8))}`
     : "pop-repo3-tray";
   const network = new WebSocketNetworkAdapter(options.server ?? SYNC_SERVER);
+  // the server's key comes from the dial, maybe before the backend is back
+  let loaded: KeyhiveBackend | undefined;
+  const relays = new Set<string>();
+  const grantRelay = (peerId: string) => {
+    if (!loaded || relays.has(peerId)) return;
+    relays.add(peerId);
+    try {
+      loaded.addRelay(fromHex(peerId));
+      log("pop: repo 3 granting relay to the sync server", peerId);
+    } catch (error) {
+      console.error("pop: repo 3 couldn't grant the sync server relay", error);
+    }
+  };
+  const peers: string[] = [];
+  watchServerPeers(network, (peerId) => {
+    peers.push(peerId);
+    grantRelay(peerId);
+  });
   const backend = await KeyhiveBackend.load({
     storage: options.storage?.(database) ?? new IndexedDBStorageAdapter({ database }),
     network: [network],
     ...("secret" in key ? { signingKey: key.secret } : {}),
   });
+
+  loaded = backend;
+  for (const peerId of peers) grantRelay(peerId);
 
   warnings.push(...(await openPublicAccess(backend)));
   backend.syncKeyhive();

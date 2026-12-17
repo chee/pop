@@ -16,8 +16,9 @@ import { render } from "solid-js/web";
 import html from "solid-js/html";
 import {
   type CatalogState,
+  createDocument,
+  type DatatypeChoice,
   type PackageState,
-  type Repo3State,
   state,
   subscribe,
   sync,
@@ -32,10 +33,10 @@ const CSS = `
     --pop-border: var(--studio-chrome-fill-offset-20, var(--studio-fill-offset-20, #d4d4d4));
     --pop-hover: var(--studio-chrome-fill-offset-10, var(--studio-fill-offset-10, #f2f2f2));
     --pop-accent: var(--studio-primary-fill, var(--studio-primary, #35f7ca));
-    --pop-accent-line: var(--studio-primary-line, var(--studio-line, black));
     --pop-danger: var(--studio-danger-fill, var(--studio-danger, #e5484d));
     --pop-family: var(--studio-family-sans, system-ui, sans-serif);
     --pop-family-code: var(--studio-family-code, ui-monospace, monospace);
+    --pop-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   }
 }
 
@@ -44,130 +45,186 @@ const CSS = `
   align-items: center;
   anchor-name: --pop-catalogs;
 }
-.pop-catalogs button {
+.pop-catalogs button,
+.pop-menu button {
   border: 0;
   background: none;
   color: inherit;
   font: inherit;
   cursor: pointer;
 }
+
 .pop-catalogs .trigger {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--studio-space-2xs, 0.25rem);
+  display: inline-grid;
+  place-items: center;
   height: 1.75rem;
-  padding: 0 var(--studio-space-xs, 0.375rem);
-  border: 1px solid var(--pop-border);
+  padding: 0 var(--studio-space-2xs, 0.25rem);
   border-radius: var(--studio-radius-sm, 4px);
+  color: var(--pop-line);
+  transition: transform 160ms var(--pop-ease-out), background-color 120ms ease;
+}
+.pop-catalogs .trigger:active { transform: scale(0.94); }
+.pop-catalogs .trigger[data-error] { color: var(--pop-danger); }
+.pop-catalogs .weasel { display: block; width: 1.5rem; height: auto; }
+
+/* menus: a quiet scale-and-fade from their trigger, out faster than in */
+.pop-menu {
+  position: fixed;
+  box-sizing: border-box;
+  max-height: min(28rem, 70vh);
+  overflow-y: auto;
+  padding: 0.375rem;
+  border: 1px solid var(--pop-border);
+  border-radius: var(--studio-radius-md, 8px);
   background: var(--pop-fill);
   color: var(--pop-line);
-  font: 500 0.75rem/1 var(--pop-family);
+  box-shadow:
+    0 0.75rem 2rem color-mix(in oklch, var(--pop-line), transparent 86%),
+    0 0.125rem 0.375rem color-mix(in oklch, var(--pop-line), transparent 92%);
+  font: 400 0.8125rem/1.35 var(--pop-family);
+  opacity: 1;
+  transform: none;
+  transition:
+    opacity 150ms var(--pop-ease-out),
+    transform 150ms var(--pop-ease-out),
+    overlay 150ms allow-discrete,
+    display 150ms allow-discrete;
 }
-.pop-catalogs .trigger:hover { background: var(--pop-hover); }
-.pop-catalogs .trigger[data-error] { border-color: var(--pop-danger); }
-.pop-catalogs .glyph { font-size: 0.85rem; }
-.pop-catalogs .count {
-  min-width: 1rem;
-  padding: 0 0.2rem;
-  border-radius: var(--studio-radius-round, 9999px);
-  background: var(--pop-accent);
-  color: var(--pop-accent-line);
-  font: 600 0.68rem/1.15 var(--pop-family);
-  text-align: center;
+.pop-menu:not(:popover-open) {
+  opacity: 0;
+  transform: scale(0.97);
+  transition-duration: 100ms;
+}
+@starting-style {
+  .pop-menu:popover-open {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pop-menu,
+  .pop-menu:not(:popover-open) { transform: none; }
 }
 
-.pop-catalogs-popover {
-  position: fixed;
+.pop-main {
   position-anchor: --pop-catalogs;
   position-area: block-start span-inline-end;
-  margin: 0 0 var(--studio-space-2xs, 0.25rem) 0;
+  margin: 0 0 0.375rem 0;
+  width: 15rem;
+  transform-origin: bottom left;
+}
+.pop-sub {
+  position-area: inline-end span-block-end;
+  position-try-fallbacks: flip-inline;
+  margin: 0 0 0 0.375rem;
   width: 20rem;
-  max-height: min(22rem, 60vh);
-  overflow-y: auto;
-  padding: var(--studio-space-2xs, 0.25rem);
-  border: 1px solid var(--pop-border);
-  border-radius: var(--studio-radius-sm, 4px);
-  background: var(--pop-fill);
-  color: var(--pop-line);
-  box-shadow: 0 0.5rem 1rem color-mix(in oklch, var(--pop-line), transparent 88%);
-  font-family: var(--pop-family);
+  transform-origin: top left;
 }
-.pop-catalogs-popover .header {
+
+.pop-menu .row {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
-  padding: var(--studio-space-2xs, 0.25rem) var(--studio-space-xs, 0.375rem);
-}
-.pop-catalogs-popover .title {
-  font: 600 0.72rem/1 var(--pop-family);
-  letter-spacing: 0.02em;
-  opacity: 0.7;
-}
-.pop-catalogs-popover .rescan {
-  font: 500 0.68rem/1 var(--pop-family);
-  opacity: 0.7;
-  text-decoration: underline;
-}
-.pop-catalogs-popover .group { margin-bottom: var(--studio-space-2xs, 0.25rem); }
-.pop-catalogs-popover .catalog {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: var(--studio-space-sm, 0.5rem);
+  gap: 0.75rem;
+  box-sizing: border-box;
   width: 100%;
-  padding: var(--studio-space-2xs, 0.25rem) var(--studio-space-xs, 0.375rem);
-  border-radius: var(--studio-radius-xs, 2px);
-  font: 500 0.78rem/1.2 var(--pop-family-code);
+  min-height: 2rem;
+  padding: 0.375rem 0.625rem;
+  border-radius: var(--studio-radius-sm, 5px);
+  font-weight: 500;
   text-align: left;
+  transition: transform 160ms var(--pop-ease-out), background-color 120ms ease;
 }
-.pop-catalogs-popover .catalog:hover { background: var(--pop-hover); }
-.pop-catalogs-popover .package {
+@media (hover: hover) and (pointer: fine) {
+  .pop-menu .row:hover:not(:disabled),
+  .pop-catalogs .trigger:hover { background: var(--pop-hover); }
+}
+.pop-menu .row:active:not(:disabled) { transform: scale(0.98); }
+.pop-menu .row:disabled { cursor: progress; opacity: 0.55; }
+.pop-menu .row:focus-visible,
+.pop-menu summary:focus-visible {
+  outline: 2px solid var(--pop-accent);
+  outline-offset: -2px;
+}
+.pop-menu .meta {
+  flex: none;
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.75rem;
+  font-weight: 400;
+  opacity: 0.55;
+}
+
+.pop-menu .status {
+  padding: 0.5rem 0.625rem;
+  font-size: 0.75rem;
+  opacity: 0.65;
+  overflow-wrap: anywhere;
+}
+.pop-menu .status[data-error] { color: var(--pop-danger); opacity: 1; }
+
+.pop-menu .group + .group { margin-top: 0.5rem; }
+.pop-menu .catalog { font: 500 0.78rem/1.3 var(--pop-family-code); }
+.pop-menu .package {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: var(--studio-space-sm, 0.5rem);
-  padding: 0.1rem var(--studio-space-xs, 0.375rem) 0.1rem var(--studio-space-md, 1rem);
-  font: 400 0.72rem/1.4 var(--pop-family);
+  gap: 0.75rem;
+  padding: 0.3rem 0.625rem 0.3rem 1.5rem;
+  font-size: 0.78rem;
 }
-.pop-catalogs-popover .name {
+.pop-menu .name {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.pop-catalogs-popover .note {
-  flex: none;
-  opacity: 0.6;
-  font-size: 0.68rem;
-}
-.pop-catalogs-popover .note[data-error] { color: var(--pop-danger); opacity: 1; }
-.pop-catalogs-popover .empty {
-  padding: var(--studio-space-xs, 0.375rem);
-  opacity: 0.6;
-  font-size: 0.72rem;
-  text-align: center;
-}
-.pop-catalogs-popover .tag {
-  margin-left: 0.3rem;
-  padding: 0 0.25rem;
+.pop-menu .note { flex: none; font-size: 0.72rem; opacity: 0.55; }
+.pop-menu .note[data-error] { color: var(--pop-danger); opacity: 1; }
+.pop-menu .tag {
+  margin-left: 0.375rem;
+  padding: 0 0.3rem;
   border: 1px solid var(--pop-border);
-  border-radius: var(--studio-radius-xs, 2px);
-  font: 500 0.6rem/1.3 var(--pop-family-code);
+  border-radius: var(--studio-radius-xs, 3px);
+  font: 500 0.62rem/1.4 var(--pop-family-code);
   opacity: 0.8;
 }
-.pop-catalogs-popover .repo3 {
-  padding: var(--studio-space-2xs, 0.25rem) var(--studio-space-xs, 0.375rem);
-  border-bottom: 1px solid var(--pop-border);
-  font-size: 0.68rem;
-  opacity: 0.8;
+
+.pop-menu .loose { margin-top: 0.5rem; }
+.pop-menu .loose summary {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 2rem;
+  padding: 0.375rem 0.625rem;
+  border-radius: var(--studio-radius-sm, 5px);
+  list-style: none;
+  cursor: pointer;
+  font-weight: 500;
 }
-.pop-catalogs-popover .repo3[data-error] { color: var(--pop-danger); opacity: 1; }
-.pop-catalogs-popover .footer {
-  padding: var(--studio-space-2xs, 0.25rem) var(--studio-space-xs, 0.375rem);
+.pop-menu .loose summary::-webkit-details-marker { display: none; }
+.pop-menu .loose summary::before {
+  content: "›";
+  display: inline-block;
+  width: 0.5rem;
+  opacity: 0.5;
+  transition: transform 160ms var(--pop-ease-out);
+}
+.pop-menu .loose[open] summary::before { transform: rotate(90deg); }
+@media (hover: hover) and (pointer: fine) {
+  .pop-menu .loose summary:hover { background: var(--pop-hover); }
+}
+
+.pop-menu .foot {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 0.375rem;
+  padding-top: 0.375rem;
   border-top: 1px solid var(--pop-border);
-  opacity: 0.6;
-  font-size: 0.66rem;
 }
+.pop-menu .foot .row { width: auto; font-weight: 400; opacity: 0.7; }
 `;
 
 let instances = 0;
@@ -178,14 +235,6 @@ function catalogNote(catalog: CatalogState): string {
   if (catalog.error) return catalog.error;
   if (catalog.scopes === undefined) return "…";
   return `${catalog.scopes} scopes`;
-}
-
-export function repo3Note(node: Repo3State): string {
-  if (node.status === "failed") return `repo 3 failed: ${node.error}`;
-  if (node.status === "starting") return "repo 3 starting…";
-  const who = node.identity === "you" ? "as you" : "as the tray";
-  const lines = [`repo 3 ${who}, ${node.network ?? "offline"}`, ...node.warnings];
-  return lines.join(" · ");
 }
 
 function packageNote(pkg: PackageState): string {
@@ -200,7 +249,12 @@ export default function CatalogsTray(element: HTMLElement): () => void {
   style.textContent = CSS;
   element.append(style);
 
-  const popoverId = `pop-catalogs-${++instances}`;
+  const instance = ++instances;
+  const popoverId = `pop-catalogs-${instance}`;
+  const createId = `pop-create-${instance}`;
+  const createAnchor = `--pop-create-${instance}`;
+  const catalogsId = `pop-catalog-list-${instance}`;
+  const catalogsAnchor = `--pop-catalog-list-${instance}`;
 
   const dispose = render(() => {
     const [snapshot, setSnapshot] = createSignal(state(), { equals: false });
@@ -226,14 +280,36 @@ export default function CatalogsTray(element: HTMLElement): () => void {
         snapshot().catalogs.filter((catalog) => catalog.error).length
     );
 
-    const open = (url: string) =>
+    const open = (url: string, type?: string) =>
       element.dispatchEvent(
         new CustomEvent("patchwork:open-document", {
-          detail: { url },
+          detail: type ? { url, type } : { url },
           bubbles: true,
           composed: true,
         })
       );
+
+    // which datatype is being made, and how the last try went
+    const [creating, setCreating] = createSignal<DatatypeChoice>();
+    const [createStatus, setCreateStatus] = createSignal<{ error?: string; text: string }>();
+    const create = async (choice: DatatypeChoice) => {
+      if (creating()) return;
+      setCreating(choice);
+      setCreateStatus({ text: `creating a ${choice.name}…` });
+      try {
+        const created = await createDocument(choice.packageUrl, choice.id);
+        setCreateStatus(undefined);
+        for (const id of [createId, catalogsId, popoverId]) {
+          (element.querySelector(`#${id}`) as HTMLElement | null)?.hidePopover?.();
+        }
+        open(created.url, created.type);
+      } catch (error) {
+        console.error(`pop: couldn't create a ${choice.id}`, error);
+        setCreateStatus({ error: "", text: `couldn't create a ${choice.name}: ${error}` });
+      } finally {
+        setCreating(undefined);
+      }
+    };
 
     const packageRow = (pkg: PackageState) => html`
       <div class="package">
@@ -256,61 +332,112 @@ export default function CatalogsTray(element: HTMLElement): () => void {
           title=${() =>
             `${groups().length} catalog(s), ${snapshot().packages.length} package(s)`}
         >
-          <span class="glyph">▤</span>
-          <span class="count">${() => groups().length}</span>
+          <svg class="weasel" viewBox="0 0 24 14" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5 9.3 C3.5 9.6 2 9 1 7.6" stroke-width="1.8"/>
+            <path d="M5.8 9.2 C8.5 5 13 5 16 8.2" stroke-width="4"/>
+            <path d="M15.8 8 L18.4 5.4" stroke-width="3"/>
+            <path d="M6.4 10.4 L6 12.8 M8.2 10.2 L8.4 12.8 M15.4 10 L15.2 12.8 M17 9.3 L17.4 12.8" stroke-width="1.4"/>
+            <path d="M17.2 4.6 C18.6 3.2 21 3.6 22.8 5.4 C23.2 5.9 22.9 6.4 22.3 6.4 L19.6 6.9 C17.8 7.2 16.6 5.6 17.2 4.6 Z" fill="currentColor" stroke-width="0.6"/>
+            <path d="M18.3 3.9 L18.4 2.6 L19.5 3.6" fill="currentColor" stroke-width="0.8"/>
+            <circle cx="20.3" cy="4.9" r="0.45" fill="var(--pop-fill)" stroke="none"/>
+          </svg>
         </button>
 
-        <div class="pop-catalogs-popover" id=${popoverId} popover>
-          <div class="header">
-            <span class="title">catalogs</span>
-            <button class="rescan" onClick=${() => void sync()}>rescan</button>
+        <div class="pop-menu pop-main" id=${popoverId} popover>
+          <button
+            class="row create-new"
+            popovertarget=${createId}
+            style=${`anchor-name: ${createAnchor}`}
+          >
+            <span>create new</span><span class="meta" aria-hidden="true">→</span>
+          </button>
+          <button
+            class="row open-catalogs"
+            popovertarget=${catalogsId}
+            style=${`anchor-name: ${catalogsAnchor}`}
+          >
+            <span>catalogs</span>
+            <span class="meta">
+              ${() => (failed() ? `${failed()} failed · ` : "")}${() => groups().length} →
+            </span>
+          </button>
+
+          <${Show} when=${() => snapshot().repo3?.status === "failed"}>
+            <div class="status" data-error="">
+              repo 3 didn't start: ${() => snapshot().repo3?.error}
+            </div>
+          <//>
+
+          <div
+            class="pop-menu pop-sub pop-create-popover"
+            id=${createId}
+            popover
+            style=${`position-anchor: ${createAnchor}`}
+          >
+            <${For} each=${() => snapshot().datatypes}>
+              ${(choice: DatatypeChoice) => html`
+                <button
+                  class="row datatype"
+                  title=${`${choice.id} from ${choice.packageUrl}`}
+                  disabled=${() => creating() !== undefined}
+                  onClick=${() => void create(choice)}
+                >
+                  <span class="name">${choice.name}</span>
+                  <span class="meta">${choice.packageName}</span>
+                </button>
+              `}
+            <//>
+            <${Show} when=${() => !snapshot().datatypes.length}>
+              <div class="status">no repo 3 package with a datatype is installed</div>
+            <//>
+            <${Show} when=${() => createStatus()}>
+              <div class="status" data-error=${() => createStatus()?.error}>
+                ${() => createStatus()?.text}
+              </div>
+            <//>
           </div>
 
-          <${Show} when=${() => snapshot().repo3}>
-            <div
-              class="repo3"
-              data-error=${() =>
-                snapshot().repo3?.status === "failed" ? "" : undefined}
-            >
-              ${() => repo3Note(snapshot().repo3!)}
-            </div>
-          <//>
-
-          <${For} each=${() => groups()}>
-            ${(group: { catalog: CatalogState; packages: PackageState[] }) => html`
-              <div class="group">
-                <button
-                  class="catalog"
-                  title=${group.catalog.url}
-                  onClick=${() => open(group.catalog.url)}
-                >
-                  <span class="name">${short(group.catalog.url)}</span>
-                  <span
-                    class="note"
-                    data-error=${group.catalog.error ? "" : undefined}
+          <div
+            class="pop-menu pop-sub pop-catalog-list"
+            id=${catalogsId}
+            popover
+            style=${`position-anchor: ${catalogsAnchor}`}
+          >
+            <${For} each=${() => groups()}>
+              ${(group: { catalog: CatalogState; packages: PackageState[] }) => html`
+                <div class="group">
+                  <button
+                    class="row catalog"
+                    title=${group.catalog.url}
+                    onClick=${() => open(group.catalog.url)}
                   >
-                    ${catalogNote(group.catalog)}
-                  </span>
-                </button>
-                <${For} each=${group.packages}>${packageRow}<//>
-              </div>
-            `}
-          <//>
+                    <span class="name">${short(group.catalog.url)}</span>
+                    <span class="note" data-error=${group.catalog.error ? "" : undefined}>
+                      ${catalogNote(group.catalog)}
+                    </span>
+                  </button>
+                  <${For} each=${group.packages}>${packageRow}<//>
+                </div>
+              `}
+            <//>
 
-          <${Show} when=${() => loose().length}>
-            <div class="group">
-              <div class="catalog"><span class="name">no catalog</span></div>
-              <${For} each=${() => loose()}>${packageRow}<//>
+            <${Show} when=${() => loose().length}>
+              <details class="loose">
+                <summary>
+                  <span class="name">no catalog</span>
+                  <span class="meta">${() => loose().length}</span>
+                </summary>
+                <${For} each=${() => loose()}>${packageRow}<//>
+              </details>
+            <//>
+
+            <${Show} when=${() => !snapshot().packages.length}>
+              <div class="status">nothing installed yet</div>
+            <//>
+
+            <div class="foot">
+              <button class="row rescan" onClick=${() => void sync()}>rescan</button>
             </div>
-          <//>
-
-          <${Show} when=${() => !snapshot().packages.length}>
-            <div class="empty">nothing installed yet</div>
-          <//>
-
-          <div class="footer">
-            an import map only reaches modules loaded after it, so a package
-            already imported keeps the resolution it started with
           </div>
         </div>
       </div>

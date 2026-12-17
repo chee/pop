@@ -26,6 +26,9 @@
  */
 
 import { isLongAutomergeUrl } from "./repo3/ids.ts";
+import { type Follower, follow } from "./repo3/follow.ts";
+import type { Created, Repo3Package } from "./repo3/index.ts";
+import { type OverlayRepoClass, patchOverlayRepo } from "./repo3/overlay.ts";
 import { type Answerer, isLongRequest, serveHandoffs } from "./repo3/serve.ts";
 import { scopesWithRepo3, withRepo3 } from "./repo3/shared.ts";
 
@@ -47,6 +50,15 @@ export type CatalogState = {
   error?: string;
 };
 
+/** A datatype a repo 3 package brings, to make new documents of. */
+export type DatatypeChoice = {
+  packageUrl: string;
+  packageName: string;
+  id: string;
+  name: string;
+  icon?: string;
+};
+
 export type Repo3State = {
   status: "starting" | "ready" | "failed";
   /** Whose key it signs with: the user's, or the tray's own. */
@@ -61,6 +73,8 @@ export type State = {
   packages: PackageState[];
   /** Undefined until a long id turns up. */
   repo3?: Repo3State;
+  /** What "create new" offers: the repo 3 packages' datatypes. */
+  datatypes: DatatypeChoice[];
 };
 
 type SettingsDoc = { modules?: string[] };
@@ -91,6 +105,8 @@ type ModuleWatcherLike = {
   handles?: Record<string, SettingsHandle>;
   staticManifests?: Record<string, SettingsDoc>;
   database?: PackageDatabaseLike;
+  /** Look the packages at `key` up again (newer ModuleWatchers have it). */
+  recheck?(key: string): void;
 };
 
 const packages = new Map<string, PackageState>();
@@ -98,7 +114,9 @@ const catalogs = new Map<string, CatalogState>();
 const injected = new Set<string>();
 const listeners = new Set<() => void>();
 let repo3: Repo3State | undefined;
-const repo3Watches = new Map<string, () => void>();
+const repo3Follows = new Map<string, Follower>();
+/** Each repo 3 package as last installed, by its url. */
+const repo3Packages = new Map<string, Repo3Package>();
 
 const loadRepo3 = () => import("./repo3/index.ts");
 
@@ -150,12 +168,34 @@ export function subscribe(listener: () => void): () => void {
 export function state(): State {
   const by = (a: string, b: string) => a.localeCompare(b);
   return {
-    catalogs: [...catalogs.values()].sort((a, b) => by(a.url, b.url)),
-    packages: [...packages.values()].sort((a, b) =>
+    // copies: the tray's lists redraw a row only for a new object
+    catalogs: [...catalogs.values()].map((c) => ({ ...c })).sort((a, b) => by(a.url, b.url)),
+    packages: [...packages.values()].map((p) => ({ ...p })).sort((a, b) =>
       by(a.name ?? a.url, b.name ?? b.url)
     ),
     repo3: repo3 && { ...repo3 },
+    datatypes: datatypes().sort((a, b) =>
+      by(a.name, b.name) || by(a.packageName, b.packageName)
+    ),
   };
+}
+
+function datatypes(): DatatypeChoice[] {
+  const choices: DatatypeChoice[] = [];
+  for (const [packageUrl, pkg] of repo3Packages) {
+    const packageName = typeof pkg.packageJson.name === "string" ? pkg.packageJson.name : packageUrl;
+    for (const plugin of pkg.plugins) {
+      if (plugin.type !== "patchwork:datatype") continue;
+      choices.push({
+        packageUrl,
+        packageName,
+        id: plugin.id,
+        name: typeof plugin.name === "string" ? plugin.name : plugin.id,
+        ...(typeof plugin.icon === "string" ? { icon: plugin.icon } : {}),
+      });
+    }
+  }
+  return choices;
 }
 
 function moduleWatcher(): ModuleWatcherLike | undefined {
@@ -268,74 +308,74 @@ export async function installPackage(packageUrl: string): Promise<void> {
 /**
  * A long-id package, read through automerge-repo 3: its catalog and its
  * imports as for any other package, and its plugins into the page's package
- * database. Read again whenever its document changes.
+ * database. Followed to each new version the way the page's ModuleWatcher
+ * follows the packages it can see (follow.ts), since it can't see these.
  */
 async function installRepo3Package(entry: PackageState): Promise<void> {
   entry.repo3 = true;
-  const install = async () => {
-    const module = await repo3Node();
-    const pkg = await module.read(entry.url);
-    if (pkg.version === entry.version) return;
-    entry.version = pkg.version;
-    if (typeof pkg.packageJson.name === "string") entry.name = pkg.packageJson.name;
+  const following = repo3Follows.get(entry.url);
+  if (following) return following.first;
+  const follower = follow<Repo3Package>({
+    name: `repo 3 package ${entry.url}`,
+    watch: async (onChange) => (await loadRepo3()).watch(entry.url, onChange),
+    read: async () => (await repo3Node()).read(entry.url),
+    apply: (pkg) => applyRepo3Package(entry, pkg),
+    onError: (error) => {
+      entry.error = error === undefined ? undefined : String(error);
+      changed();
+    },
+  });
+  repo3Follows.set(entry.url, follower);
+  return follower.first;
+}
 
-    const catalog = pkg.packageJson.patchwork?.catalog;
-    if (typeof catalog === "string" && catalog.startsWith("automerge:")) {
-      entry.catalog = catalog;
-      await installCatalog(catalog);
-    }
+/** Install one version of a long-id package. */
+async function applyRepo3Package(entry: PackageState, pkg: Repo3Package): Promise<void> {
+  entry.version = pkg.version;
+  repo3Packages.set(entry.url, pkg);
+  if (typeof pkg.packageJson.name === "string") entry.name = pkg.packageJson.name;
 
-    // Its own imports, and always the tray's repo 3 stack for the bare names
-    // the page's map gives repo 2. Modules load from the pinned path the
-    // service worker redirects to; the bare one is for anything that asks for
-    // the package by its id.
-    entry.imports = pkg.imports ? Object.keys(pkg.imports).length : 0;
-    const imports = withRepo3(pkg.imports);
-    const pinned = new URL(pkg.base).pathname;
-    const bare = catalogPath(pkg.key);
-    injectScopes({ [pinned]: imports }, pinned);
-    injectScopes({ [bare]: imports }, bare);
-    console.log(`pop: repo 3 imports for ${entry.name ?? entry.url} at ${pinned} and ${bare}`, imports);
+  const catalog = pkg.packageJson.patchwork?.catalog;
+  if (typeof catalog === "string" && catalog.startsWith("automerge:")) {
+    entry.catalog = catalog;
+    await installCatalog(catalog);
+  }
 
-    // A package whose plugins are in its entry module rather than its
-    // package.json is the page's to add: its ModuleWatcher imports the entry
-    // through the service worker, which this answers.
-    const database = moduleWatcher()?.database;
-    if (database && pkg.plugins.length) {
-      const isNew = database.get?.(pkg.key)?.version !== pkg.version;
-      database.add({
-        key: pkg.key,
-        version: pkg.version,
-        importUrl: pkg.importUrl,
-        base: pkg.base,
-        packageJson: pkg.packageJson,
-        plugins: pkg.plugins,
-        addedBy: { by: "package-list", entry: entry.url },
-      });
-      if (isNew) database.announce?.(pkg.key);
-    }
-  };
+  // Its own imports, and always the tray's repo 3 stack for the bare names
+  // the page's map gives repo 2. Modules load from the pinned path the
+  // service worker redirects to; the bare one is for anything that asks for
+  // the package by its id.
+  entry.imports = pkg.imports ? Object.keys(pkg.imports).length : 0;
+  const imports = withRepo3(pkg.imports);
+  const pinned = new URL(pkg.base).pathname;
+  const bare = catalogPath(pkg.key);
+  injectScopes({ [pinned]: imports }, pinned);
+  injectScopes({ [bare]: imports }, bare);
+  console.log(`pop: repo 3 imports for ${entry.name ?? entry.url} at ${pinned} and ${bare}`, imports);
 
-  try {
-    await install();
-    entry.error = undefined;
-  } catch (error) {
-    entry.error = String(error);
+  const watcher = moduleWatcher();
+  const database = watcher?.database;
+  if (database && pkg.plugins.length) {
+    const isNew = database.get?.(pkg.key)?.version !== pkg.version;
+    database.add({
+      key: pkg.key,
+      version: pkg.version,
+      importUrl: pkg.importUrl,
+      base: pkg.base,
+      packageJson: pkg.packageJson,
+      plugins: pkg.plugins,
+      addedBy: { by: "package-list", entry: entry.url },
+    });
+    if (isNew) database.announce?.(pkg.key);
+    console.log(`pop: ${entry.name ?? entry.url} ${pkg.version} is in the package database${isNew ? ", announced" : ""}`);
+  } else if (watcher?.recheck) {
+    // Its plugins are in its entry module, which the page's ModuleWatcher
+    // imports through the service worker (answered here). It can't see a
+    // long id move, so tell it to look again.
+    watcher.recheck(entry.url);
+    console.log(`pop: ${entry.name ?? entry.url} keeps its plugins in its entry module; asked the page's ModuleWatcher to look again`);
   }
   changed();
-
-  if (!repo3Watches.has(entry.url)) {
-    const module = await loadRepo3();
-    repo3Watches.set(
-      entry.url,
-      module.watch(entry.url, () =>
-        void install()
-          .then(() => (entry.error = undefined))
-          .catch((error) => (entry.error = String(error)))
-          .finally(changed)
-      ),
-    );
-  }
 }
 
 /** Answers the service worker for long ids, loading repo 3 if it isn't yet. */
@@ -357,6 +397,99 @@ function serve(): () => void {
     if (--serving.count > 0) return;
     serving.stop();
     serving = undefined;
+  };
+}
+
+/** The page's `window.patchwork`, as far as "create new" uses it. */
+type PatchworkLike = {
+  repo?: { find(url: string): Promise<FolderHandle> };
+  account?: { doc?(): { rootFolderUrl?: string } | undefined };
+};
+
+type FolderHandle = {
+  change(fn: (doc: { docs?: Array<Record<string, unknown>> }) => void): void;
+};
+
+function patchwork(): PatchworkLike | undefined {
+  try {
+    return (globalThis as { window?: { patchwork?: PatchworkLike } }).window?.patchwork;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A new, private repo 3 document of a package's datatype, linked at the top
+ * of the user's root folder as the sidebar's "new" does. Opening it is the
+ * caller's: the tray dispatches `patchwork:open-document`.
+ */
+export async function createDocument(packageUrl: string, id: string): Promise<Created> {
+  const pkg = repo3Packages.get(packageUrl);
+  if (!pkg) throw new Error(`pop: ${packageUrl} isn't installed`);
+  const created = await (await repo3Node()).createFromDatatype(pkg, id);
+  await linkInRootFolder(created).catch((error) =>
+    console.error(`pop: couldn't link ${created.url} in the root folder`, error)
+  );
+  return created;
+}
+
+async function linkInRootFolder({ url, name, type }: Created): Promise<void> {
+  const page = patchwork();
+  const rootFolderUrl = page?.account?.doc?.()?.rootFolderUrl;
+  if (!page?.repo || !rootFolderUrl) {
+    console.log(`pop: no root folder on this page, so ${url} isn't linked anywhere`);
+    return;
+  }
+  const folder = await page.repo.find(rootFolderUrl);
+  folder.change((doc) => {
+    if (!Array.isArray(doc.docs)) doc.docs = [];
+    doc.docs.unshift({ name, type, url });
+  });
+  console.log(`pop: linked ${name} (${url}) at the top of the root folder ${rootFolderUrl}`);
+}
+
+// The page's shared copy, through its import map: the class every
+// `<patchwork-view>` makes its overlay from. Named in a variable so neither
+// esbuild nor deno tries to resolve it.
+const PROVIDERS = "@inkandswitch/patchwork-providers";
+
+let overlay: { restore: Promise<() => void>; count: number } | undefined;
+// The last restore, which a new patch waits out: otherwise a quick remount
+// finds the old patch still on, leaves it, and the restore then takes it off.
+let restored: Promise<void> = Promise.resolve();
+
+/**
+ * Patch the page's `OverlayRepo` so views find long urls in repo 3, while
+ * anything is watching. A page without patchwork-providers is left alone.
+ */
+function patchOverlay(): () => void {
+  overlay ??= {
+    count: 0,
+    restore: restored.then(() =>
+      import(PROVIDERS) as Promise<{ OverlayRepo?: OverlayRepoClass }>
+    ).then(
+      ({ OverlayRepo }) => {
+        if (!OverlayRepo?.prototype?.find) {
+          console.log("pop: this page's patchwork-providers has no OverlayRepo to patch");
+          return () => {};
+        }
+        return patchOverlayRepo(OverlayRepo, async (url, signal) =>
+          (await repo3Node()).findForView(url, signal));
+      },
+      (error) => {
+        console.log(`pop: no ${PROVIDERS} on this page, so views find long urls as before:`, error);
+        return () => {};
+      },
+    ),
+  };
+  overlay.count++;
+  let stopped = false;
+  return () => {
+    if (stopped || !overlay) return;
+    stopped = true;
+    if (--overlay.count > 0) return;
+    restored = overlay.restore.then((restore) => restore());
+    overlay = undefined;
   };
 }
 
@@ -403,6 +536,7 @@ export function watch(): () => void {
   let stopped = false;
   const attached = new Set<SettingsHandle>();
   const stopServing = serve();
+  const stopPatching = patchOverlay();
 
   const refresh = async () => {
     if (stopped) return;
@@ -426,6 +560,7 @@ export function watch(): () => void {
   return () => {
     stopped = true;
     stopServing();
+    stopPatching();
     for (const handle of attached) handle.off?.("change", listener);
   };
 }

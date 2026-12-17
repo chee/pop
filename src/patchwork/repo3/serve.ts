@@ -159,6 +159,12 @@ export function serveHandoffs(
     `pop: listening for long-id handoffs on ${HANDOFF_CHANNEL}` +
       (serviceWorker ? " and from the service worker" : " (no service worker here)"),
   );
+  // What the page's automerge worker says when it boots: the service worker
+  // re-broadcasts every handoff still waiting, so a long-id request made
+  // before this was listening gets answered rather than timing out. The
+  // page's worker hears its own requests again too, as after its own restart.
+  channel.postMessage({ type: "online" });
+  log(`pop: posted online on ${HANDOFF_CHANNEL}, so the service worker re-sends any handoffs in flight`);
   return () => {
     channel.removeEventListener("message", onBroadcast);
     serviceWorker?.removeEventListener("message", onResolve);

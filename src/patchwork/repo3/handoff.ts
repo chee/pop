@@ -24,7 +24,6 @@ import {
   type AutomergeUrl,
   type DocHandle,
   type Repo,
-  type UrlHeads,
 } from "automerge-repo-3/slim";
 import { defaultBranch, resolvePath } from "./resolve.ts";
 import {
@@ -33,7 +32,7 @@ import {
   type HandoffReply,
   type HandoffRequestMessage,
 } from "./serve.ts";
-import { find } from "./find.ts";
+import { find, waitForHeads } from "./find.ts";
 import { absolute, type Imports, rewriteImports, scopeFor } from "./rewrite.ts";
 
 const RESOLVE_TIMEOUT_MS = 30_000;
@@ -46,29 +45,6 @@ function text(id: string, status: number, body: string): HandoffReply {
     type: "response",
     response: { status, body, headers: { "content-type": "text/plain" } },
   };
-}
-
-function waitForHeads(
-  handle: DocHandle<unknown>,
-  heads: UrlHeads,
-  signal: AbortSignal,
-): Promise<boolean> {
-  if (handle.hasHeads(heads)) return Promise.resolve(true);
-  if (signal.aborted) return Promise.resolve(false);
-  return new Promise((resolve) => {
-    const done = (found: boolean) => {
-      handle.off("heads-changed", check);
-      signal.removeEventListener("abort", aborted);
-      resolve(found);
-    };
-    const check = () => {
-      if (handle.hasHeads(heads)) done(true);
-    };
-    const aborted = () => done(false);
-    handle.on("heads-changed", check);
-    signal.addEventListener("abort", aborted);
-    check();
-  });
 }
 
 const isJavaScript = (type: string, path: string[]) =>

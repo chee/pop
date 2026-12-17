@@ -43,6 +43,7 @@ const PROVIDED = [
  * so there is one copy of each, the one keyhive's backend was built against.
  */
 const BUNDLED = [
+  "resolve.exports",
   "@automerge/automerge",
   "@automerge/automerge-repo",
   "@automerge/automerge-repo-keyhive",

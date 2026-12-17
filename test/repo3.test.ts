@@ -18,6 +18,15 @@ import { createAnswerer } from "../src/patchwork/repo3/handoff.ts";
 import { readPackage } from "../src/patchwork/repo3/packages.ts";
 import { resolvePath } from "../src/patchwork/repo3/resolve.ts";
 import { type HandoffReply, serveHandoffs } from "../src/patchwork/repo3/serve.ts";
+import { findAt } from "../src/patchwork/repo3/find.ts";
+import { patchOverlayRepo } from "../src/patchwork/repo3/overlay.ts";
+import {
+  createDoc,
+  datatypeModule,
+  exportPath,
+  moduleUrl,
+} from "../src/patchwork/repo3/create.ts";
+import { fromHex, watchServerPeers } from "../src/patchwork/repo3/node.ts";
 
 let repo: Repo;
 
@@ -245,6 +254,37 @@ test("a broadcast request is answered on the channel", async () => {
   }
 });
 
+test("starting says online, so the service worker re-sends what's in flight", async () => {
+  const pkg = await makePackage();
+  const name = `pop-test-${crypto.randomUUID()}`;
+  const ours = new BroadcastChannel(name);
+  const serviceWorkerSide = new BroadcastChannel(name);
+  // a request the service worker broadcast before pop was listening
+  const stranded = request(`${pkg.url}/index.js`);
+  const reply = Promise.withResolvers<HandoffReply>();
+  serviceWorkerSide.onmessage = (event) => {
+    // what the service worker does with an online: re-broadcast what's pending
+    if (event.data?.type === "online") serviceWorkerSide.postMessage(stranded);
+    if (event.data?.id === stranded.id) reply.resolve(event.data);
+  };
+  const logged: string[] = [];
+  const stop = serveHandoffs(createAnswerer(async () => repo), {
+    channel: ours,
+    serviceWorker: undefined,
+    locks: undefined as unknown as LockManager,
+    log: (line) => void logged.push(String(line)),
+  });
+  try {
+    const answered = await reply.promise;
+    assert.equal(answered.type === "response" && answered.response.status, 307);
+    assert.ok(logged.some((line) => /posted online/.test(line)), logged.join("\n"));
+  } finally {
+    stop();
+    ours.close();
+    serviceWorkerSide.close();
+  }
+});
+
 test("the user's key comes out of the page's keyhive", async () => {
   const { userKey } = await import("../src/patchwork/repo3/node.ts");
   const keyPair = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
@@ -464,4 +504,172 @@ test("the tray hands over a tool's JavaScript with its bare imports resolved", a
   // which, pinned, may be kept for good; app.js, rewritten, may not
   assert.match(String((await as("plain.js")).headers?.["cache-control"]), /immutable/);
   assert.match(String((await as("app.js")).headers?.["cache-control"]), /immutable/);
+});
+
+/** Stands in for patchwork-providers' OverlayRepo: finds from "repo 2". */
+function fakeOverlayRepo() {
+  return class OverlayRepo {
+    name = "an overlay";
+    find(id: unknown, _options?: { signal?: AbortSignal }): Promise<unknown> {
+      return Promise.resolve({ from: "repo 2", id, by: this.name });
+    }
+  };
+}
+
+test("a patched OverlayRepo finds long urls in repo 3 and the rest as before", async () => {
+  const OverlayRepo = fakeOverlayRepo();
+  const original = OverlayRepo.prototype.find;
+  const asked: { url: string; signal: AbortSignal }[] = [];
+  const logged: string[] = [];
+  const restore = patchOverlayRepo(
+    OverlayRepo,
+    (url, signal) => {
+      asked.push({ url, signal });
+      return Promise.resolve({ from: "repo 3", url });
+    },
+    (line) => void logged.push(String(line)),
+  );
+  try {
+    const overlay = new OverlayRepo();
+    const long = (await repo.create({})).url;
+    assert.deepEqual(await overlay.find(long), { from: "repo 3", url: long });
+    assert.equal(asked.length, 1);
+    assert.ok(!asked[0].signal.aborted, "with a signal that gives up later");
+
+    const short = "automerge:6iXwddwF9cwrjmM5yqp2xUENxUY";
+    assert.deepEqual(await overlay.find(short), { from: "repo 2", id: short, by: "an overlay" });
+    assert.equal(asked.length, 1, "a short url never reaches repo 3");
+
+    // the caller's signal is passed on
+    const caller = new AbortController();
+    await overlay.find(long, { signal: caller.signal });
+    caller.abort();
+    assert.ok(asked[1].signal.aborted);
+
+    assert.ok(logged.some((line) => line.includes(`overlay find ${long}`)), logged.join("\n"));
+
+    // patching twice doesn't wrap twice, and its restore leaves the first be
+    const again = patchOverlayRepo(OverlayRepo, () => Promise.reject(new Error("second")), () => {});
+    assert.deepEqual(await overlay.find(long), { from: "repo 3", url: long });
+    again();
+    assert.deepEqual(await overlay.find(long), { from: "repo 3", url: long });
+  } finally {
+    restore();
+  }
+  assert.equal(OverlayRepo.prototype.find, original, "restore puts the original back");
+});
+
+test("a failed repo 3 find reaches the view as a rejection", async () => {
+  const OverlayRepo = fakeOverlayRepo();
+  const restore = patchOverlayRepo(OverlayRepo, () => Promise.reject(new Error("nope")), () => {});
+  try {
+    const long = (await repo.create({})).url;
+    await assert.rejects(new OverlayRepo().find(long), /nope/);
+  } finally {
+    restore();
+  }
+});
+
+test("findAt finds a document, or its view at pinned heads", async () => {
+  const handle = await repo.create<{ n: number }>({ n: 1 });
+  const first = handle.heads();
+  await handle.change((d) => void (d.n = 2));
+  const signal = AbortSignal.timeout(5_000);
+
+  const found = await findAt<{ n: number }>(repo, handle.url, signal);
+  assert.equal(found.doc()?.n, 2);
+
+  const pinned = stringifyAutomergeUrl({ documentId: handle.documentId, heads: first });
+  const view = await findAt<{ n: number }>(repo, pinned, signal);
+  assert.equal(view.doc()?.n, 1);
+  assert.deepEqual(view.heads(), first);
+});
+
+test("findAt gives up on heads it never gets", async () => {
+  const handle = await repo.create<{ n: number }>({ n: 1 });
+  const other = await repo.create<{ n: number }>({ n: 1 });
+  const pinned = stringifyAutomergeUrl({ documentId: handle.documentId, heads: other.heads() });
+  await assert.rejects(findAt(repo, pinned, AbortSignal.timeout(100)), /heads/);
+});
+
+test("a datatype's export resolves as the package database resolves it", () => {
+  const pkg = {
+    exports: {
+      ".": "./index.js",
+      "./datatype": { patchwork: "./dt.patchwork.js", import: "./dt.js" },
+      "./plain": { import: "./plain.js", require: "./plain.cjs" },
+    },
+  };
+  assert.equal(exportPath(pkg), "./index.js");
+  assert.equal(exportPath(pkg, "./datatype"), "./dt.patchwork.js");
+  assert.equal(exportPath(pkg, "./plain"), "./plain.js");
+  assert.equal(exportPath({ main: "./main.js" }), "./main.js");
+  assert.throws(() => exportPath(pkg, "./missing"), /no export/);
+  assert.equal(
+    moduleUrl(
+      {
+        key: "k", importUrl: "i", version: "v", base: "https://site.test/abc/",
+        packageJson: pkg, plugins: [],
+      },
+      { type: "patchwork:datatype", id: "thing", export: "./datatype" },
+    ),
+    "https://site.test/abc/dt.patchwork.js",
+  );
+});
+
+test("a datatype module is its default, if it has one, and must init", () => {
+  const init = () => {};
+  assert.equal(datatypeModule({ default: { init } }, "x").init, init);
+  assert.equal(datatypeModule({ init }, "x").init, init);
+  assert.throws(() => datatypeModule({ default: {} }, "thing"), /thing datatype's module has no init/);
+});
+
+test("a new document gets its datatype's init, its type, its package and a name", async () => {
+  const created = await createDoc(repo, {
+    type: "thing",
+    packageUrl: "automerge:pkg",
+    module: {
+      init(doc: { title?: string; items?: unknown[] }) {
+        doc.title = "a fresh thing";
+        doc.items = [];
+      },
+      getTitle: (doc: { title: string }) => doc.title,
+    },
+  });
+  assert.ok(isLongAutomergeUrl(created.url));
+  assert.equal(created.name, "a fresh thing");
+  assert.equal(created.type, "thing");
+  const doc = (await repo.find<Record<string, unknown>>(created.url)).doc();
+  assert.deepEqual(doc?.items, []);
+  assert.deepEqual(doc?.["@patchwork"], { type: "thing", suggestedImportUrl: "automerge:pkg" });
+
+  const untitled = await createDoc(repo, { type: "blank", module: { init() {} } });
+  assert.equal(untitled.name, "new blank");
+});
+
+test("the server's peer id is heard from each dial, before and after it connects", () => {
+  const heard: string[] = [];
+  const listeners: Array<(status: { peerId?: string }) => void> = [];
+  let started: unknown;
+  const adapter = {
+    start(host: unknown) {
+      started = host;
+    },
+    stop: () => Promise.resolve(),
+  };
+  watchServerPeers(adapter as never, (peerId) => void heard.push(peerId));
+  adapter.start({
+    accept: () => Promise.resolve("p"),
+    dial: () => ({
+      status: { peerId: "0xaa" },
+      subscribe: (fn: (status: { peerId?: string }) => void) => void listeners.push(fn),
+    }),
+  });
+  const host = started as { dial: (d: unknown, o: unknown) => unknown };
+  host.dial({}, {});
+  listeners[0]({});
+  listeners[0]({ peerId: "bb" });
+  assert.deepEqual(heard, ["0xaa", "bb"]);
+  assert.deepEqual([...fromHex("0x0aff")], [10, 255]);
+  assert.throws(() => fromHex("xyz"), /not hex/);
 });
