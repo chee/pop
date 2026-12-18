@@ -18,7 +18,7 @@ export const plugins: PluginDescriptor[] = [
   {
     type: "patchwork:component",
     id: "pop",
-    name: "Catalogs",
+    name: "Weasel",
     icon: "Library",
     tags: ["system-tray"],
     load: async () => (await import("./tray.ts")).default,

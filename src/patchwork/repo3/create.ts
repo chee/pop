@@ -64,6 +64,7 @@ export type LivePlugin = {
   id: string;
   name?: string;
   icon?: string;
+  unlisted?: boolean;
   load?(): unknown;
   import?: string;
 };
@@ -92,6 +93,7 @@ export function entryUrl(pkg: Repo3Package): string {
  * The datatypes `pkg` brings: those its package.json lists under
  * `patchwork.plugins`, or, for a package with no such list, those its entry
  * module exports (an index.js package, as the page's ModuleWatcher reads one).
+ * A datatype marked `unlisted` isn't offered: it's there to open, not to make.
  */
 export async function datatypesIn(pkg: Repo3Package, importModule: Import): Promise<DatatypeInfo[]> {
   const info = (p: { id: string; name?: unknown; icon?: unknown }): DatatypeInfo => ({
@@ -99,11 +101,9 @@ export async function datatypesIn(pkg: Repo3Package, importModule: Import): Prom
     name: typeof p.name === "string" ? p.name : p.id,
     ...(typeof p.icon === "string" ? { icon: p.icon } : {}),
   });
-  if (pkg.plugins.length) {
-    return pkg.plugins.filter((p) => p.type === DATATYPE).map(info);
-  }
-  const plugins = pluginsOf(await importModule(entryUrl(pkg)));
-  return plugins.filter((p) => p.type === DATATYPE).map(info);
+  const listed = (p: { type: string; unlisted?: unknown }) => p.type === DATATYPE && p.unlisted !== true;
+  if (pkg.plugins.length) return pkg.plugins.filter(listed).map(info);
+  return pluginsOf(await importModule(entryUrl(pkg))).filter(listed).map(info);
 }
 
 /** The code of `pkg`'s datatype `id`, from wherever `pkg` keeps its plugins. */

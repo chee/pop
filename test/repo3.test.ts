@@ -695,6 +695,7 @@ test("an index.js package's datatypes come from the plugins its entry exports", 
     plugins: [
       { type: "patchwork:datatype", id: "knitfold", name: "Knitfold Scarf", icon: "Shirt",
         load: () => Promise.resolve({ init }) },
+      { type: "patchwork:datatype", id: "yarn", name: "Yarn", unlisted: true },
       { type: "patchwork:tool", id: "knitfold", name: "Knitfold" },
     ],
   };
@@ -719,6 +720,7 @@ test("a manifest package's datatypes come from its package.json, without importi
     { name: "manifested", exports: { "./datatype": "./dt.js" } },
     [
       { type: "patchwork:datatype", id: "thing", name: "Thing", export: "./datatype" },
+      { type: "patchwork:datatype", id: "part", name: "Part", export: "./datatype", unlisted: true },
       { type: "patchwork:tool", id: "thing" },
     ],
   );
